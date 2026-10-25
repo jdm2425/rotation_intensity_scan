@@ -3,7 +3,181 @@
 ```markdown
 # Current State
 
+## Scan speed and per-exposure preview (2026-10-24)
+
+GUI scans now publish a provisional spectrum after every detector exposure,
+including when internal averages exceed one. An orange dashed current-spectrum
+preview is distinct from the completed replicate mean. A separate bounded
+worker mailbox prevents queued preview accumulation; previews never count as
+saved measurements or enter harmonic/SEM calculations. Completion, failure and
+cancellation restore completed data. Exposure budgets now explain both averaging
+levels and the expected preview interval. Existing exposure/replicate settings
+are preserved.
+
+The scan-only `Predict successive targets from this scan's feedback` option
+defaults on and is saved in project settings and run config. The first target
+still obtains a fresh bracket. Later targets can try up to two local candidates
+from prior verified observations, with a fresh full-duration power trace at
+each candidate. Poor/inconsistent predictions fall back to fresh endpoints;
+unsafe samples and hardware failures abort without fallback. Pauses, new runs,
+and feedback older than ten minutes invalidate predictions. Manual/CLI target
+behaviour, power statistics, raw-sample limits, settling/sampling settings,
+shutter/probe guards, and stage limits are unchanged.
+
+Hardware GUI runs now flush diagnostic monotonic phase timings to
+`timings.jsonl`; nested durations overlap. The offline baseline and scientific
+averaging tradeoffs are in `SCAN_PERFORMANCE_REVIEW_20261024.md`.
+New hardware-free scan and Qt preview regressions cover independent preview
+buffers, unchanged exposure counts/final averages, fresh power verification,
+drift/rebracketing, decreasing branches, invalidation/expiry, disabled prediction,
+unsafe-sample abort/persistence, failed acquisitions, cancellation, and stale
+preview rejection. Physical cadence and speed improvements remain unverified;
+no hardware was connected for this change.
+
+## Ophir COM connection fallback (2026-10-21)
+
+The driver now tries comtypes `GetModule`/`CreateObject` with the installed
+StarLab 4.00 x64 DLL when pywin32 Dispatch creation or `ScanUSB` method lookup
+fails. The fallback follows `StopAllStreams`, `CloseAll`, then the existing USB
+discovery, serial/sensor checks, and configuration path. It never retries an
+actual device-operation failure with another backend. comtypes is pinned in
+`requirements-hardware.txt` and installed in the project environment. Fake-COM
+tests pass for selection, reset order, failures, and cleanup. The actual DLL
+loads with `GetModule` and its generated interface exposes `ScanUSB`; no COM
+object or device was opened for that metadata check. The power-probe,
+power-safety, acquisition-guard, round-trip, and launcher tests also pass.
+Live fallback connection remains unverified.
+
 ## Campaign GUI
+
+GUI launch repaint regression fixed: the cursor marker's draw-event callback
+previously called QtAgg blit, which synchronously repaints the widget. When a
+pending draw ran inside Qt paintEvent, that re-entered painting and produced
+recursive-repaint/QPainter errors. The callback now only caches the background
+and draws the marker into the current renderer; the existing Qt paint completes
+normally. Mouse-driven blitting remains outside the draw callback. The new
+hardware-free `tests.test_gui_plot_repaint` verifies no nested repaint and
+full-window startup/resizing/theme changes on both offscreen and native Windows
+Qt backends. Plot interaction, fake live view, widgets, and launcher tests pass.
+No hardware was connected.
+
+The 2026-10-23 spectrometer-panel review added Log Y, transformed panning,
+Fit spectrum, model/driver/exposure-range display, selectable Ocean USB
+backends, and paused saving. Signed/non-positive values are masked only in a
+logarithmic display. Exposure metadata commits only after acceptance; invalid
+live updates retain the previous settings. Wavelength calibration is cached
+per connection, software averaging owns its buffers and can stop between
+exposures, and reconnect clears stale backgrounds/traces. The installed SR6
+driver accepts 7.2–4999.999 ms; the nominal hardware maximum is 5 s.
+All 30 selected hardware-free modules pass, including fake OceanFX/native
+capability propagation. The only broader-suite failure was an existing Windows
+short/long TEMP path assertion, now corrected to test folder identity.
+See `docs/SPECTROMETER_PANEL_REVIEW.md` for findings, tests, sources, and the
+OceanFX USB setup. Physical OceanFX and revised acquisition timing are not
+hardware-validated. No hardware tests were run.
+
+Alignment spectrum interactions now support left-dragging the y-axis to scale
+vertically, with explicit Y limits and autoscaling switched off until the
+operator re-enables it. Hovering selects an actual finite, visible displayed
+wavelength sample directly above/below the cursor. A reused scatter marker and
+`lambda`/`counts` labels below the plot follow new displayed frames while the
+cursor is stationary and clear on leave. Background-subtracted values remain
+display-only. The GUI-only interaction helper uses blitting for mouse updates
+and does not alter acquisition, raw spectra, or persistence. Synthetic mouse
+and full Qt live-view/widget regressions pass; no hardware tests were run.
+
+As requested on 2026-10-23, passive live view requires only the spectrometer,
+in both Hardware and Simulation. Other device connections and probe position
+do not gate Start or subsequent live frames. Read-only status refresh continues
+for optional connected hardware; failed readbacks show unknown rather than
+aborting the spectrometer stream. Live startup never moves stages or opens the
+shutter. Experiment scan, shutter-opening, and probe-motion interlocks remain
+in place. Hardware-free backend/Qt/widget regressions verify spectrometer-only
+streaming, inserted/unknown probe state, failing optional hardware, and retained
+experiment probe guards. No hardware tests were run.
+
+The shared GUI plot style now uses inward major/minor ticks on all four sides,
+subtle major grids, and thin consistent spines for both themes.
+
+Live acquisition startup now explicitly selects normal/software trigger mode
+(SeaBreeze mode 0) at Ocean connection and on each live start. Previously it
+inherited the instrument trigger state left by other software. Configuration
+and USB read failures retain the vendor error and advise closing OceanView
+before reconnecting. Hardware defaults, USB backend, serials, and experiment
+probe guards are unchanged. This is a defensive fix, not a confirmed diagnosis of the
+operator's latest failure: the available startup logs show PI communication
+errors but no corresponding live spectrometer traceback.
+
+Alignment now shows a persistent Acquisition readiness reason when Start is
+disabled, including a missing spectrometer connection or another active operation.
+The same predicate controls button availability and click validation. A
+GUI-only watchdog warns if frames stop for longer than the expected exposure
+and averaging budget, without moving hardware, bypassing interlocks, starting
+another reader, or interrupting a vendor call. Hardware-free Ocean, backend,
+Qt live-view, and widget regressions pass, including inherited trigger state,
+USB errors, stalled-read UI responsiveness, and recovery after pause. Live
+hardware verification has not been performed for these changes.
+
+Settings now persists an operator-selected experiment raw-sample power limit
+(default 20 mW, editable up to 3000 mW) and PI velocity override. The power limit
+is used by manual measurement/targeting, scans, calibration, request validation,
+and saved configuration/attempts. GUI meter selection remains `30.0mW` for
+limits up to 30 mW and uses the live-verified `AUTO` option above that. Invalid
+or flagged meter samples still abort independently of the chosen ceiling.
+Settings cannot be applied during an active operation. PI velocity defaults to
+`Keep controller velocity` (stored as zero); a positive override is applied and
+verified while idle and on subsequent connection, up to PI's published unloaded
+rating of 500 mm/s for V-408.132020. The previous GUI/backend/driver range
+incorrectly reused the startup cap; manual range and remembered-value validation
+now use one manufacturer-rating helper in the driver. The automatic startup cap
+remains 20 mm/s. The controller may reject a lower configured limit; rejection
+and mismatched readback still fail explicitly. The setter issues VEL/readback only, refuses an
+off-target axis, and never moves, references, or changes travel limits.
+Hardware-free tests pass for an accepted 50 mW scan at an 80 mW limit, an 81 mW
+overshoot saved/aborted before spectra, request validation, and explicit PI
+velocity/readback failures. The extended PI driver/backend/widget tests cover
+500 mm/s, rejection above 500, and controller rejection of an otherwise valid
+request. These settings have not been hardware-tested; 500 mm/s is an unloaded
+rating, not a verified operating speed with the mounted probe.
+
+The operator reports the probe is now before the shutter. Optical-order
+selection was deliberately skipped under the requested short implementation
+scope: shared probe-session, feedback, motion, and cleanup interlocks still use
+the coded shutter-before-probe assumption. No alternate-order behaviour was
+enabled or claimed verified.
+
+Live alignment now uses a single latest-frame mailbox between the worker and
+GUI. A 100 ms GUI timer renders the newest frame, updating the existing plot
+line instead of clearing/rebuilding the axes for every exposure. Acquisition
+continues at device speed without an accumulating Qt frame queue. Start shows
+an immediate first-frame waiting message and logs the request before worker
+preflight. Live errors remain visible after stopping and full tracebacks are
+logged. Actual configuration/acquisition failures still release the Ocean handle.
+`tests.test_gui_live_view` reproduces fast fake streaming through the real Qt
+worker, checks settings/pause responsiveness, a 2,000-frame burst, error
+reporting, single-threaded ownership, and spectrometer-only acquisition. It uses
+fake hardware only; this update has not been hardware-validated.
+
+All manual move targets in Devices and Alignment (both rotation mounts and the
+PI stage) now pair `Current` readback with an explicit `Move to` field and a
+`Use current` button. Untouched targets follow valid live positions; editing a
+target protects it from subsequent polls. `Use current` copies readback and
+resumes following without commanding motion. Disconnection removes the live
+readout and disables copying, without replacing the target with zero. Scan
+ranges and calibration/targeting bounds remain independent operator settings.
+The offscreen widget regression verifies all six controls, external updates,
+pending-target preservation, copying, disconnection, and no motion signals.
+
+Manual controller changes now reach the existing device table, safety badges,
+and Alignment readbacks while idle and during hardware live spectrum viewing.
+The idle worker timer polls once per second; live view performs the same
+read-only stage/shutter/PI checks between frames at a one-second interval.
+Only changed snapshots are published, on the existing hardware owner thread.
+No polling action moves hardware or reconnects a device. The shutter table
+explicitly shows OPEN/CLOSED and leaves unverified states unknown. Long detector
+integrations delay refresh until the next frame boundary. Probe position is
+informational during passive live view. Hardware-free backend and offscreen
+widget regressions verify these behaviours; no physical tests were performed.
 
 Hardware and Simulation now have an explicit boundary throughout the complete
 widget tree. After all tabs are built, Hardware mode reapplies physical-device
@@ -14,10 +188,9 @@ Simulation. GUI probe defaults come from `POWER_METER_STAGE` rather than a
 second hard-coded representation, and hardware power/probe logs no longer
 describe physical operations as simulated.
 
-Hardware Ocean SR live view requires its actual dependencies: the connected
-spectrometer and a connected PI stage reporting the probe at the configured out
-position. Missing sample/waveplate stages or Ophir meter no longer disable live
-view. The backend retains the live probe-out guard. Calibration similarly
+Hardware Ocean SR live view requires only the connected spectrometer.
+Missing PI, shutter, sample/waveplate stages, or Ophir meter do not disable live
+view. Calibration still
 depends only on waveplate, shutter, PI stage, and Ophir connections; it does not
 require the spectrometer or second rotation stage.
 
@@ -77,9 +250,11 @@ near-zero readback.
 
 Hardware GUI incident-power measurement is implemented. Ophir connects as
 controller `3144168` with sensor `3141552`, returned wavelength `>800`, and
-fixed range `30.0mW`. `RetractablePowerProbe` performs the verified sequence.
+fixed range `30.0mW` at the default power ceiling, or `AUTO` above 30 mW.
+`RetractablePowerProbe` performs the verified sequence.
 Raw traces are saved pickle-free under `results/power_measurements` before
-acceptance; invalid/status-flagged samples or a positive raw sample above 20 mW
+acceptance; invalid/status-flagged samples or a positive raw sample above the
+configured power ceiling (20 mW by default)
 reject the mean. Duration, settling, and poll interval persist in Settings with
 defaults 10 s, 3 s, and 0.1 s. The GUI also includes simulated manual controls,
 calibration-workflow mock-up, scan
@@ -189,10 +364,11 @@ saving under `results/live_spectrometer` by default. Saved arrays and metadata
 remain pickle-free. The existing physical `tools.live_spectrometer` is not
 invoked by the GUI.
 
-In Ocean SR Hardware mode, live refresh is acquisition-limited: every completed
-spectrum is published immediately without an added timer delay. Integration
-time, internal averaging, driver/USB transfer, and plot rendering therefore set
-the achievable rate. The refresh-interval field applies only to Simulation.
+In Ocean SR Hardware mode, acquisition is limited by integration time, internal
+averaging and driver/USB transfer. There is no added
+acquisition delay. The GUI draws the newest spectrum up to ten times per second
+independently of acquisition, so old display frames cannot accumulate. The
+refresh-interval field applies only to Simulation.
 
 The Alignment tab also embeds waveplate and sample motion, simulated
 target-power setting, and simulated incident-power measurement. These commands

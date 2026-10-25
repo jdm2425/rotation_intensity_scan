@@ -300,6 +300,42 @@ class PIStageConnectionTests(unittest.TestCase):
 
 
 class PIStagePreparationTests(unittest.TestCase):
+    def test_explicit_velocity_can_increase_or_decrease_without_motion(self) -> None:
+        stage, fake = connected_stage(config=PIStageConfig(configured_velocity_mm_s=20.0))
+        for velocity in (2.0, 50.0, 500.0, 0.5):
+            self.assertEqual(stage.set_velocity_mm_s(velocity), velocity)
+            self.assertEqual(fake.velocity_mm_s, velocity)
+        self.assertFalse(any(command[0] in {"MOV", "FRF", "SVO", "EAX"} for command in fake.commands))
+
+    def test_explicit_velocity_rejects_limits_motion_and_bad_readback(self) -> None:
+        stage, fake = connected_stage(config=PIStageConfig(configured_velocity_mm_s=20.0))
+        for velocity in (0, -1, 500.1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                stage.set_velocity_mm_s(velocity)
+        self.assertFalse(fake.commands)
+        fake.on_target = False
+        with self.assertRaises(PIStageStateError):
+            stage.set_velocity_mm_s(2.0)
+        self.assertFalse(fake.commands)
+        fake.on_target = True
+        fake.ignore_velocity_command = True
+        with self.assertRaises(PIStageStateError):
+            stage.set_velocity_mm_s(2.0)
+
+    def test_explicit_velocity_preserves_controller_rejection(self) -> None:
+        stage, fake = connected_stage()
+        fake.vel_error = RuntimeError("PI velocity parameter out of range")
+        with self.assertRaisesRegex(PIStageStateError, "controller rejected"):
+            stage.set_velocity_mm_s(100.0)
+        self.assertEqual(fake.velocity_mm_s, 1.0)
+        self.assertFalse(any(command[0] in {"MOV", "FRF", "SPA", "WPA"} for command in fake.commands))
+
+    def test_explicit_velocity_requires_a_verified_stage_rating(self) -> None:
+        stage, fake = connected_stage(config=PIStageConfig(configured_stage_model=None))
+        with self.assertRaisesRegex(ValueError, "No verified PI maximum velocity"):
+            stage.set_velocity_mm_s(100.0)
+        self.assertFalse(fake.commands)
+
     def test_unreferenced_axis_refuses_prepare_before_any_command(self) -> None:
         fake = FakeGCSDevice()
         fake.referenced = False

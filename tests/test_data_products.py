@@ -523,7 +523,8 @@ def test_saved_analysis_run_loader() -> None:
         )
         assert loaded.run_id == source_experiment.name
         assert loaded.run_label == "Publication Run A"
-        assert loaded.source_experiment == source_experiment
+        # Windows TEMP may use an 8.3 alias while the loader returns its long path.
+        assert loaded.source_experiment.samefile(source_experiment)
         assert loaded.recipe == recipe
         assert len(loaded.results) == len(run_a.results)
         for original, restored in zip(run_a.results, loaded.results):

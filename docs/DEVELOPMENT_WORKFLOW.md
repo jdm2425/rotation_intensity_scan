@@ -5,17 +5,38 @@
 
 ## Campaign GUI regression
 
+The GUI backend regression includes operator power/velocity settings: 50 mW
+is accepted under an 80 mW ceiling; an 81 mW raw sample aborts before spectra
+and preserves the failed attempt/limit. The PI fake-GCS regression verifies
+explicit velocity increases/decreases through the 500 mm/s manufacturer rating,
+separate startup-cap enforcement, ceiling validation, controller rejection, off-target refusal,
+and qVEL readback failure without motion commands. Widget tests check both new
+Settings fields and propagation into scan requests.
+
 The GUI backend has a hardware-free regression test:
 
 ```powershell
 python -m tests.test_gui_simulation
 python -m tests.test_gui_spectrometer_backend
+python -m tests.test_gui_live_view
+python -m tests.test_spectrum_plot_interaction
+python -m tests.test_gui_plot_repaint
 python -m tests.test_gui_widgets
 python -m tests.test_pi_reference_workflow
 python -m tests.test_ocean_sr_health
+python -m tests.test_scan_optimisation
+python -m tests.test_gui_scan_preview
 python -m tests.test_campaign_project
 python -m tests.test_start_gui
 ```
+
+The scan-optimisation regression injects fake Ocean/Ophir/stage/shutter devices
+and uses temporary-directory persistence. It verifies bounded prediction with
+fresh measurements, drift fallback, cache expiry/pause invalidation, unsafe
+readings, cancellation, failed exposures, unchanged averaging and independent
+preview buffers. The Qt scan-preview regression checks mailbox coalescing,
+stale-frame rejection, preserved saved counts/statistics, and project settings.
+Neither connects real hardware.
 
 The first test uses synthetic spectra and temporary-directory persistence. The
 spectrometer-backend test injects a fake Ocean SR and verifies single-threaded
@@ -24,6 +45,59 @@ uses the offscreen Qt platform and requires `requirements-gui.txt`. No test
 connects hardware. Launching starts in Hardware mode without connecting
 anything; selecting Hardware is also inert, but pressing `Connect alignment
 devices` attempts physical shutter, rotation-stage, and Ocean SR connections.
+
+The backend regression also changes fake stage/shutter state externally while
+idle and streaming, verifies changed readbacks without motion commands or
+duplicate unchanged snapshots, checks unknown shutter state, and confirms
+manual probe insertion leaves passive live acquisition running. A fake
+clock makes live polling deterministic. The offscreen widget regression checks
+that the existing idle timer updates the shutter badge/table and Alignment
+angle from external state changes without a GUI command.
+
+The widget test also exercises every manual rotation/PI target in Devices and
+Alignment: live current labels and untouched targets update together, edited
+targets persist, `Use current` copies without motion, and disconnects disable
+copying. Scan ranges and calibration/targeting bounds must remain unchanged.
+
+`tests.test_gui_live_view` runs Hardware-mode UI actions through the real Qt
+worker with injected fake devices only. It verifies a bounded latest-frame
+mailbox during a 2,000-frame burst, plot-line reuse, immediate startup status,
+settings changes, prompt pause, owner-thread acquisition, persistent failure
+messages, and streaming with only the fake spectrometer connected.
+It also holds a fake detector read on an event to verify a visible no-frame
+warning, responsive Pause, and cleanup after the read returns. Widget checks
+cover missing-spectrometer readiness and continued availability with missing PI
+connection or unknown/inserted probe state. Backend tests also inject broken PI
+and shutter readbacks without stopping live view and retain experiment guards.
+Ocean driver tests start with a fake external
+trigger, verify normal-mode restoration, and exercise actionable USB errors.
+
+The spectrum interaction test uses Agg and synthetic mouse events to verify
+y-axis drag direction/release, unchanged x-limits/data, actual-sample cursor
+selection, clipping/non-finite handling, stationary-cursor frame updates, and
+leave cleanup. The Qt live-view test checks readout labels, drag-to-manual
+scaling, persistence of limits across frames, and Autoscale reset. These tests
+never instantiate a physical device.
+
+The repaint regression instruments Qt paint/draw/blit and explicitly forces a
+pending Agg draw to run inside a real Qt paintEvent. It rejects nested blits and
+Qt recursive-paint/QPainter warnings, then checks full-window startup, resizing,
+and theme changes without any Connect action. It defaults to offscreen; to
+exercise native Windows painting without connecting hardware:
+
+```powershell
+$env:QT_QPA_PLATFORM = 'windows'
+python -m tests.test_gui_plot_repaint
+Remove-Item Env:QT_QPA_PLATFORM
+```
+
+The extended panel regressions cover linear/log panning and scaling, signed and
+all-non-positive log displays, Fit reset, exposure capability UI, rejected
+settings retaining the connection, OceanFX native model/ranges via a fake API,
+reused intensity buffers, cancellation between averages, calibration caching,
+session/background reset, and pickle-free paused saves. The 2026-10-23 full
+hardware-free run passed 30 explicit modules; its record and initial Windows
+path-identity test correction are documented in `SPECTROMETER_PANEL_REVIEW.md`.
 
 For routine setup and launch, run `python start_gui.py`. The standard-library
 launcher creates/reuses `.venv`, satisfies the appropriate requirement files,
@@ -213,6 +287,11 @@ deterministic synthetic results and temporary directories. The Ophir, PI,
 power-probe, power-policy, and acquisition-guard tests inject fake devices;
 their method names such as `ConnectUSB`, `MOV`, and `ScanUSB` are fake calls and
 do not access vendor runtimes or laboratory hardware.
+
+The Ophir test also fakes pywin32 and comtypes imports to verify Dispatch
+preference, fallback after creation/method-lookup failure, startup reset order,
+dependency/DLL errors, balanced COM cleanup, and no backend retry after an
+actual USB discovery failure. It never loads the StarLab DLL.
 
 ### Offline analysis workflow
 

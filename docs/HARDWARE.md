@@ -43,6 +43,12 @@ state cannot be verified by software.
 
 ### Optical order and retractable power probe
 
+On 2026-10-22 the operator reported moving the power probe before the shutter.
+The following is the **coded interlock assumption**, not confirmation of that
+new physical arrangement. Optical-order selection has not been implemented;
+changing it requires coordinated probe-session, feedback, motion, and cleanup
+updates rather than a GUI-only switch. Existing shutter sequencing is retained.
+
 The fixed order for this experiment is:
 
 ```text
@@ -67,6 +73,14 @@ read failure is considered recoverable only after the shutter-closed out state
 has been verified.
 
 ### Ophir meter: live-verified identity and settings
+
+The GUI's experiment power ceiling is now an operator setting, defaulting to
+20 mW. Its UI upper bound is 3000 mW, matching the highest returned range, not
+a newly established experiment damage threshold. Limits above 30 mW select the
+already verified `AUTO` option. Raw invalid/status-flagged samples retain their
+existing abort policy. The physical sensor wavelength/statistics/calibration
+semantics are unchanged. The GUI records the chosen ceiling in attempts and
+run configuration; CLI workflows retain their own configured ceilings.
 
 An approved live connection verified:
 
@@ -149,10 +163,22 @@ reference motion. A single +0.100 mm absolute move and return to the observed st
 succeeded, with the final return within the configured 0.01 mm tolerance. The
 shutter began and ended closed.
 
-The configured `velocity_mm_s=1.0` is a maximum startup velocity. The driver
-reduces a faster live value to 1 mm/s and verifies readback before closed-loop
-preparation; if the controller is already slower, it retains that safer value.
-It never speeds the axis up automatically.
+The original commissioning used `velocity_mm_s=1.0` as a maximum startup
+velocity. The current repository configuration is 20.0 mm/s; this feature did
+not change it. Startup reduces a faster live value to the configured ceiling
+and verifies readback, retaining an already slower value. The GUI now supports
+an explicit persistent operator override up to PI's published unloaded stage
+rating (500 mm/s for V-408.132020), separately from the startup cap: VEL is applied
+only on an on-target axis and verified with qVEL. This may increase speed when
+the operator explicitly selects it; zero leaves the controller speed alone.
+The setter issues no motion/reference, servo, or persistent parameter commands.
+Its tests use fake GCS APIs; this new override has not been hardware-tested.
+
+The manual rating comes from the [PI V-408 datasheet dated 2025-04-14](https://www.physikinstrumente.com/en/?downloadFileUid=2718&downloadUid=4621&type=5600).
+This is an unloaded maximum, not a verified speed for the probe assembly. It is
+not a queried live controller limit: the controller may enforce a lower limit,
+and its VEL rejection or mismatched qVEL readback is surfaced to the operator.
+No controller limits or persistent parameters are changed to obtain this range.
 
 The supplied `C-891-UserManual-MS251E.pdf` is not an exact model manual: its
 stated scope is C-891.130300, although C-891.120200 appears in examples/updater
@@ -381,7 +407,24 @@ controller parameters.
 
 The Juno driver uses the registered
 `OphirLMMeasurement.CoLMMeasurement` COM server supplied with StarLab through
-`pywin32==312`. Connection, configuration, streaming, data retrieval, and
+`pywin32==312`. If Dispatch creation or `ScanUSB` method lookup fails, it
+uses `comtypes==1.4.17` to load the type library directly from
+`C:\Program Files\Ophir Optronics\StarLab 4.00\COM x64\OphirLMMeasurement.dll`
+with `GetModule`, then creates `CoLMMeasurement`. The fallback calls
+`StopAllStreams` and `CloseAll` on that object before USB discovery. Keep other
+Ophir clients closed. Actual USB discovery, identity, or configuration failures
+are reported without switching backends or retrying device operations.
+
+On 2026-10-21, pywin32 could create the COM object on this PC but type-info
+and method lookup failed with `0x8002801D` (library not registered).
+Administrator DLL re-registration returned success but did not fix lookup.
+The DLL reports embedded type-library version 10.10, with description 10.11;
+registered version 10.10 loads and 10.11 does not. The comtypes fallback is
+covered with fake APIs. Loading the actual DLL with `GetModule` and resolving
+the generated `ScanUSB` interface succeeds without opening a device; live
+connection through it remains unverified.
+
+Connection, configuration, streaming, data retrieval, and
 cleanup must remain on the same thread because COM is apartment-threaded.
 Close StarLab before Python opens the Juno.
 

@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import AbstractContextManager, nullcontext
+from typing import Callable
 
 from hardware.devices.spectrometer.spectrum import Spectrum
+from acquisition.timing import ScanTimings
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,7 @@ class Acquisition:
         shutter_open_delay: float = 0.10,
         shutter_close_delay: float = 0.00,
         before_open=None,
+        timings: ScanTimings | None = None,
     ):
 
         self.spectrometer = spectrometer
@@ -76,12 +80,17 @@ class Acquisition:
             shutter_close_delay
         )
         self.before_open = before_open
+        self.timings = timings
+
+    def _timed(self, phase: str) -> AbstractContextManager[None]:
+        return self.timings.measure(phase) if self.timings is not None else nullcontext()
     # ------------------------------------------------------------------
 
     def acquire(
         self,
         *,
         averages: int = 1,
+        on_progress: Callable[[Spectrum, int, int], None] | None = None,
     ) -> Spectrum:
         """
         Acquire a single illuminated spectrum.
@@ -95,9 +104,11 @@ class Acquisition:
             logger.debug("Opening shutter.")
 
             if self.before_open is not None:
-                self.before_open()
+                with self._timed("probe_out_guard"):
+                    self.before_open()
 
-            self.shutter.open()
+            with self._timed("shutter_open"):
+                self.shutter.open()
 
             #
             # Allow the shutter to finish moving.
@@ -105,13 +116,15 @@ class Acquisition:
 
             if self.shutter_open_delay > 0:
 
-                time.sleep(
-                    self.shutter_open_delay
-                )
+                with self._timed("shutter_open_settle"):
+                    time.sleep(self.shutter_open_delay)
 
-            spectrum = self.spectrometer.acquire(
-                averages=averages,
-            )
+            with self._timed("detector_acquire"):
+                progressive = getattr(self.spectrometer, "acquire_with_progress", None)
+                if on_progress is not None and callable(progressive):
+                    spectrum = progressive(averages=averages, on_progress=on_progress)
+                else:
+                    spectrum = self.spectrometer.acquire(averages=averages)
 
             #
             # Optional hold time before closing.
@@ -129,7 +142,8 @@ class Acquisition:
 
             logger.debug("Closing shutter.")
 
-            self.shutter.close()
+            with self._timed("shutter_close"):
+                self.shutter.close()
     # ------------------------------------------------------------------
 
     def acquire_dark(

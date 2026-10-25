@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 import math
 import threading
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from hardware.devices.power_meter.models import PowerTrace
 from hardware.devices.power_meter.ophir_juno import (
@@ -18,6 +19,9 @@ from hardware.devices.power_meter.ophir_juno import (
     OphirIdentityError,
     OphirJunoPowerMeter,
     OphirThreadError,
+    OPHIR_COM_DLL_PATH,
+    OPHIR_COM_PROG_ID,
+    _default_com_factory,
     ophir_status_name,
 )
 
@@ -506,6 +510,112 @@ def test_optional_dependency_is_loaded_only_on_real_connect() -> None:
     meter.close()
 
 
+def test_default_factory_prefers_pywin32_without_scanning() -> None:
+    com = FakeOphirCom()
+    client = SimpleNamespace(Dispatch=Mock(return_value=com))
+    with patch(
+        "hardware.devices.power_meter.ophir_juno.importlib.import_module",
+        return_value=client,
+    ) as imports:
+        assert _default_com_factory() is com
+    imports.assert_called_once_with("win32com.client")
+    client.Dispatch.assert_called_once_with(OPHIR_COM_PROG_ID)
+    assert com.calls == []
+
+
+def test_comtypes_fallback_after_creation_or_method_lookup_failure() -> None:
+    for broken_dispatch in (RuntimeError("dispatch failed"), object()):
+        com = FakeOphirCom()
+        com.StopAllStreams = lambda: com._record("StopAllStreams")
+        com.CloseAll = lambda: com._record("CloseAll")
+        coclass = object()
+        fallback = SimpleNamespace(
+            GetModule=Mock(return_value=SimpleNamespace(CoLMMeasurement=coclass)),
+            CreateObject=Mock(return_value=com),
+        )
+        dispatch = Mock()
+        if isinstance(broken_dispatch, Exception):
+            dispatch.side_effect = broken_dispatch
+        else:
+            dispatch.return_value = broken_dispatch
+        runtime = FakeComRuntime(com)
+        meter = OphirJunoPowerMeter(
+            com_initialize=runtime.initialize,
+            com_uninitialize=runtime.uninitialize,
+        )
+        with patch("pathlib.Path.is_file", return_value=True), patch(
+            "hardware.devices.power_meter.ophir_juno.importlib.import_module",
+            side_effect=[SimpleNamespace(Dispatch=dispatch), fallback],
+        ):
+            meter.connect()
+        assert meter.connected
+        fallback.GetModule.assert_called_once_with(str(OPHIR_COM_DLL_PATH))
+        fallback.CreateObject.assert_called_once_with(coclass)
+        assert com.calls[:4] == [
+            ("StopAllStreams",), ("CloseAll",), ("ScanUSB",),
+            ("OpenUSBDevice", DEFAULT_CONTROLLER_SERIAL),
+        ]
+        meter.close()
+        assert com.calls.count(("Close", com.handle)) == 1
+        assert runtime.events[-1][0] == "uninitialize"
+
+
+def test_fallback_errors_are_actionable_and_balance_com_runtime() -> None:
+    prefix = "hardware.devices.power_meter.ophir_juno."
+    for failure in (ModuleNotFoundError("comtypes"), "missing_dll", "create_failed"):
+        fallback = SimpleNamespace(
+            GetModule=Mock(return_value=SimpleNamespace(CoLMMeasurement=object())),
+            CreateObject=Mock(side_effect=RuntimeError("synthetic creation failure")),
+        )
+        runtime = FakeComRuntime(FakeOphirCom())
+        meter = OphirJunoPowerMeter(
+            com_initialize=runtime.initialize,
+            com_uninitialize=runtime.uninitialize,
+        )
+        expected = (
+            OphirDependencyError if isinstance(failure, Exception)
+            else OphirConnectionError
+        )
+        with patch("pathlib.Path.is_file", return_value=failure != "missing_dll"), patch(
+            prefix + "importlib.import_module",
+            side_effect=[
+                SimpleNamespace(Dispatch=Mock(return_value=object())),
+                failure if isinstance(failure, Exception) else fallback,
+            ],
+        ):
+            error = assert_raises(expected, meter.connect)
+        if failure == "missing_dll":
+            assert str(OPHIR_COM_DLL_PATH) in str(error)
+            fallback.CreateObject.assert_not_called()
+        elif failure == "create_failed":
+            assert "synthetic creation failure" in str(error)
+            assert "pywin32 failed" in str(error)
+        else:
+            assert "requirements-hardware.txt" in str(error)
+        assert not meter.connected
+        assert [name for name, _ in runtime.events] == ["initialize", "uninitialize"]
+        meter.close()
+
+
+def test_usb_scan_failure_does_not_switch_backends_or_retry() -> None:
+    com = FakeOphirCom()
+    com.failures["ScanUSB"] = RuntimeError("USB discovery failed")
+    runtime = FakeComRuntime(com)
+    meter = OphirJunoPowerMeter(
+        com_initialize=runtime.initialize,
+        com_uninitialize=runtime.uninitialize,
+    )
+    with patch(
+        "hardware.devices.power_meter.ophir_juno.importlib.import_module",
+        return_value=SimpleNamespace(Dispatch=Mock(return_value=com)),
+    ) as imports:
+        error = assert_raises(OphirConnectionError, meter.connect)
+    imports.assert_called_once_with("win32com.client")
+    assert "USB discovery failed" in str(error)
+    assert com.calls == [("ScanUSB",)]
+    assert runtime.events[-1][0] == "uninitialize"
+
+
 def main() -> None:
     test_named_configuration_identity_and_idempotent_close()
     test_serial_and_sensor_validation_cleanup()
@@ -516,6 +626,10 @@ def main() -> None:
     test_settings_cannot_change_while_streaming()
     test_cross_thread_calls_are_rejected_before_com_use()
     test_optional_dependency_is_loaded_only_on_real_connect()
+    test_default_factory_prefers_pywin32_without_scanning()
+    test_comtypes_fallback_after_creation_or_method_lookup_failure()
+    test_fallback_errors_are_actionable_and_balance_com_runtime()
+    test_usb_scan_failure_does_not_switch_backends_or_retry()
     print("OPHIR POWER METER TEST PASSED")
 
 

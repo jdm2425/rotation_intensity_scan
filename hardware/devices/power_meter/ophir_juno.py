@@ -1,9 +1,10 @@
 """Reusable Ophir Juno USB power-meter driver.
 
 The driver uses Ophir's installed ``OphirLMMeasurement`` COM server through
-pywin32.  pywin32 is imported lazily only when a real connection is requested,
-so importing this module and running fake-device tests has no hardware or COM
-side effects.
+pywin32, with a comtypes fallback loaded from the installed StarLab DLL when
+dispatch creation or ScanUSB method lookup fails. Both libraries are imported
+lazily, so importing this module and running fake-device tests has no hardware
+or COM side effects.
 
 Ophir COM objects are apartment-threaded.  Connection, configuration,
 streaming, data retrieval, and cleanup must therefore all occur on the thread
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 import importlib
 import logging
 import math
+from pathlib import Path
 import threading
 import time
 from typing import Callable
@@ -28,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 
 OPHIR_COM_PROG_ID = "OphirLMMeasurement.CoLMMeasurement"
+OPHIR_COM_DLL_PATH = Path(
+    r"C:\Program Files\Ophir Optronics\StarLab 4.00\COM x64\OphirLMMeasurement.dll"
+)
 DEFAULT_CONTROLLER_SERIAL = "3144168"
 DEFAULT_SENSOR_SERIAL = "3141552"
 DEFAULT_CHANNEL = 0
@@ -164,13 +169,56 @@ def _default_com_factory() -> object:
             "the OphirLMMeasurement COM server installed with StarLab."
         ) from exc
 
+    com = None
     try:
-        return win32_client.Dispatch(OPHIR_COM_PROG_ID)
-    except Exception as exc:
-        raise OphirConnectionError(
-            "Could not create OphirLMMeasurement COM object. Close StarLab, "
-            "confirm its COM component is installed, and try again."
+        com = win32_client.Dispatch(OPHIR_COM_PROG_ID)
+        # Dispatch can succeed even when an unregistered type library prevents
+        # method resolution. Check lookup only; USB discovery happens later.
+        if not callable(getattr(com, "ScanUSB")):
+            raise TypeError("Ophir ScanUSB is not callable.")
+        return com
+    except Exception as dispatch_error:
+        com = None
+        logger.warning(
+            "Ophir pywin32 dispatch unavailable (%s); trying comtypes with %s",
+            dispatch_error,
+            OPHIR_COM_DLL_PATH,
+        )
+        try:
+            return _comtypes_com_factory()
+        except OphirDependencyError:
+            raise
+        except Exception as fallback_error:
+            raise OphirConnectionError(
+                "Could not create OphirLMMeasurement COM interface. "
+                f"pywin32 failed: {dispatch_error}. "
+                f"comtypes fallback using {OPHIR_COM_DLL_PATH} failed: "
+                f"{fallback_error}. Close StarLab and verify its COM installation."
+            ) from fallback_error
+
+
+def _comtypes_com_factory() -> object:
+    try:
+        comtypes_client = importlib.import_module("comtypes.client")
+    except (ImportError, OSError) as exc:
+        raise OphirDependencyError(
+            "Ophir pywin32 dispatch failed; the DLL fallback requires "
+            "'comtypes'. Install requirements-hardware.txt with the project "
+            "interpreter, then reconnect."
         ) from exc
+
+    if not OPHIR_COM_DLL_PATH.is_file():
+        raise OphirConnectionError(
+            f"Ophir fallback DLL not found: {OPHIR_COM_DLL_PATH}. "
+            "Install the 64-bit StarLab 4.00 COM component."
+        )
+    ophir_lib = comtypes_client.GetModule(str(OPHIR_COM_DLL_PATH))
+    com = comtypes_client.CreateObject(ophir_lib.CoLMMeasurement)
+    # Follow the vendor startup sequence on this newly created fallback object,
+    # before discovery or opening this driver's selected device.
+    com.StopAllStreams()
+    com.CloseAll()
+    return com
 
 
 def _no_op() -> None:

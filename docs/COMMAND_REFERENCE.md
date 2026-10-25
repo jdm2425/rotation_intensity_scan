@@ -1,5 +1,48 @@
 # Command Reference
 
+### Live alignment acquisition
+
+Close OceanView before connecting the spectrometer in this GUI. Disconnect it
+here before using OceanView. The GUI selects normal/software detector triggering
+on connection and each live start; externally triggered acquisition is not an
+implemented workflow. On Alignment, **Acquisition readiness** explains why Start
+is disabled: only the spectrometer must be connected, and no other operation
+can be active. Live view works with other devices disconnected and with the
+probe in, out, or unverified. Start never moves the probe or opens the shutter.
+Experiment scans still require their configured hardware and verified probe-out.
+If a read stalls, Status warns after allowing for exposure time and averages.
+Pause waits for the current device call; it cannot interrupt a vendor USB call.
+Software averaging can now be cancelled between exposures; a partial average
+is discarded. Save displayed spectrum also works after Pause has completed.
+
+The disconnected **Spectrometer driver** selector offers Python USB, Native
+SeaBreeze USB, and Automatic fallback. For an OceanFX connected by USB, select
+Native SeaBreeze USB, enter its serial under Devices, and connect. Physical
+OceanFX compatibility has not yet been tested. Instrument model, accepted
+exposure range, and nominal frame exposure are shown in Alignment. The range
+comes from the selected backend; SR6 is currently 7.2–4999.999 ms because the
+backend excludes the 5-second endpoint. Averaging extends the observation
+interval while preserving arithmetic-mean counts.
+
+On the Alignment spectrum, left-drag the y-axis/tick labels upward to zoom in
+vertically or downward to zoom out. This turns off vertical autoscaling and
+updates the Y minimum/maximum fields, preserving the chosen scale across live
+frames. Re-enable **Autoscale vertical axis** to reset the range.
+
+Enable **Pan** and drag within the plot to move both axes, or middle-drag at
+any time. Panned ranges persist across live frames. **Fit spectrum** clears
+manual limits and fits the displayed spectrum again. **Log Y** selects a
+logarithmic intensity axis; it hides non-positive plotted values and explains
+when no positive values exist. Acquired/saved data remain unchanged. Switching
+between linear and logarithmic mode resets only the vertical view.
+
+Hover over the plot to highlight the nearest visible wavelength sample on the
+displayed spectrum (the point directly above/below the cursor). The labels
+below the x-axis show `lambda = ... nm` and `counts = ...`, including any active
+background subtraction. They update with new frames even if the cursor stays
+still, and clear when it leaves the plot. Paused spectra support the same
+controls. These display operations do not change acquisition or saved data.
+
 This is the central reference for commands normally used at the experiment.
 Update it whenever a runnable command, option, default, or safety behaviour
 changes. For the parser's exact current syntax, append `--help` to a command.
@@ -27,6 +70,28 @@ starts in Hardware mode but connects nothing until the operator explicitly
 requests it. Simulation mode remains available and uses synthetic device state
 and spectra while exercising the real measurement persistence format.
 
+In Experiment Setup, **Internal averages** is the number of sequential detector
+exposures per saved spectrum. **Independent spectra per point** is the number
+of saved spectra at each angle/intensity point. Both contribute to total
+exposure time; the displayed exposure budget shows the multiplication. Live
+Run previews the current partial average after each individual exposure
+(about 4.5 s at 4500 ms), while the completed spectrum remains saved only after
+all internal averages finish. The orange dashed preview does not enter saved
+progress, the completed replicate mean, SEM, or harmonic results.
+
+**Predict successive targets from this scan's feedback** defaults on for GUI
+scans. Every accepted target still requires fresh measured power. Previous
+observations propose bounded local angles, with fresh-endpoint fallback on a
+poor model and invalidation after a pause or ten minutes without a successful
+target. Disable the option to bracket each target from scratch. The choice is
+saved in projects/run configuration; standalone CLI/manual targeting retains
+fresh endpoint measurements. Power sampling duration and settling are unchanged.
+
+Hardware GUI run folders also contain **timings.jsonl** with flushed monotonic
+phase timings, including failed phases. Nested phases overlap; do not add a
+parent duration to its children. Power sampling duration remains recorded in
+the raw trace metadata. These diagnostics do not change the experiment format.
+
 Recommended setup and launch (from the repository root):
 
 ```powershell
@@ -52,6 +117,33 @@ The script cannot install vendor runtimes (Kinesis, SeaBreeze, PI Software
 Suite, or Ophir StarLab); install those separately for the corresponding
 physical devices. Preflight imports no hardware driver and connects nothing.
 
+Ophir connections first try pywin32 Dispatch. Creation or `ScanUSB` method
+lookup failure enables a comtypes fallback using the installed StarLab 4.00
+`COM x64\OphirLMMeasurement.dll`. The fallback calls `StopAllStreams` and
+`CloseAll` before discovery, so close StarLab and other Ophir clients first.
+`requirements-hardware.txt` includes the required comtypes package; existing
+environments can install it through `python start_gui.py --check-only`.
+Serial/sensor checks, meter settings, and power safety rules still apply.
+
+Connected-device readbacks update automatically about once per second, both
+while idle and during hardware live spectrum viewing. Controller-reported
+stage positions and shutter button changes appear in Devices, Alignment, and
+the safety heading. Polling is read-only and does not move or reconnect devices.
+During live view, updates wait for the current detector frame to finish, so
+long integrations can delay them. Live view refuses the next frame if the
+probe is no longer verified out. Automated scans/calibrations update at their
+existing operation boundaries. The GUI can display only changes reported by
+the controllers; moving an optic independently of its motor is not measured.
+
+Every manual rotation/PI move control in Devices and Alignment shows its live
+`Current` position beside a `Move to` target. Until edited, the target follows
+readback instead of retaining a startup zero. Once edited, the requested target
+is preserved while `Current` continues updating. `Use current` copies the latest
+valid position and resumes following; only the corresponding Move button
+commands motion. Disconnected/unknown positions are identified and cannot be
+copied. Scan coordinates, calibration limits, and reviewed targeting branches
+are not overwritten by live positions.
+
 The title and banner must say `HARDWARE` at startup. The operating-mode
 selector offers `Hardware`. Selecting it does not connect;
 `Connect alignment devices` accesses the physical shutter, waveplate/sample
@@ -74,17 +166,28 @@ enabled.
 
 Hardware-mode controls and logs refer only to physical devices; synthetic
 actions are available only after explicitly selecting Simulation. Ocean SR live
-view requires the connected spectrometer and a connected PI stage with the
-probe live-verified out. It does not require the unrelated sample/waveplate
-stage or Ophir connection. Calibration requires waveplate, shutter, PI stage,
+view requires only the connected spectrometer. PI, shutter, rotation-stage,
+and Ophir connections are optional for live view. Calibration requires waveplate, shutter, PI stage,
 and Ophir only.
+
+`Start Ocean SR live view` immediately shows a first-frame waiting message and
+logs the request. Acquisition runs at device speed while the plot displays the
+newest frame up to ten times per second to keep controls responsive. Integration
+time and averaging apply between acquisitions; Pause waits for the current
+acquisition to finish. Plotting retains one trace rather than accumulating old
+frames. Live failure reasons stay in the status and Devices log. Probe position
+does not gate passive live viewing; a real
+Ocean configuration/read failure still requires explicit reconnection.
 
 `Open shutter` and `Close shutter` controls are present on both Devices and
 Alignment. Close is enabled whenever the shutter is connected. Open proceeds
 directly when probe-out is live-verified. If it is unknown or not out, a stopped
 operator may use the explicit laser-risk warning to override; override is
-refused during live acquisition. Live spectra themselves require verified
+refused during live acquisition. Passive live spectra do not require verified
 probe-out. Closing during live view is processed between frames.
+
+GUI plots use inward major/minor ticks on all four sides, lighter major grids,
+and consistent thin axis borders in both light and dark themes.
 
 The PI stage can be moved to any absolute position within the intersection of
 the configured application envelope and controller-reported live limits. Each
@@ -113,8 +216,9 @@ and Ophir are connected and live spectra are stopped. It performs the guarded
 one-shot probe sequence and saves a pickle-free raw trace under
 `results/power_measurements`. Duration, settling, and polling default to 10 s,
 3 s, and 0.1 s and are configurable in Settings. The GUI selects `>800` and
-fixed `30.0mW`; invalid/status-flagged samples or a positive raw sample above
-20 mW reject the mean while preserving the trace.
+fixed `30.0mW` at the default power ceiling or `AUTO` for limits above 30 mW;
+invalid/status-flagged samples or a positive raw sample above the configured
+experiment power limit reject the mean while preserving the trace.
 
 In Scan Setup, select `Waveplate angle (deg)` to run a guarded real scan. The
 GUI requests operator confirmation, closes the shutter for stage moves,
@@ -136,18 +240,38 @@ selected label.
 For `Target power (mW)`, enter the physically reviewed monotonic waveplate
 minimum/maximum, direction, tolerance, maximum iterations, and minimum angle
 step. An optional `malus_calibration.json` may supply the first candidate only.
-Each target freshly measures both endpoints, persists every feedback trace,
-and keeps the PI probe inserted for that bounded feedback block before
-retracting it for spectra. This GUI path is hardware-free tested but not yet
-physically commissioned.
+With scan feedback prediction enabled, only the first target and fallback paths
+require fresh endpoint measurements; later targets may use freshly measured
+local candidates. Every feedback trace is persisted, and the PI probe stays
+inserted for that bounded feedback block before retracting for spectra. The
+revised prediction/preview path is hardware-free tested; physical timing remains
+unverified.
 
 The `Settings` tab stores operator preferences between sessions. It currently
 contains rotation readback tolerance (`0.001`–`5 deg`, default `0.05 deg`),
 detector saturation-warning threshold (default `65535 counts`), probe in/out
-positions, and power duration/settling/polling. Restore Safe Defaults resets
-them. Hardware identity, shutter mapping, motion limits,
-homing, PI travel limits/driver tolerance, and Ophir safety semantics are
-deliberately not exposed. Probe insertion/retraction positions are exposed.
+positions, power duration/settling/polling, experiment power limit, and PI
+velocity. Apply and remember is accepted only while operations are stopped.
+
+- **Experiment power limit:** defaults to 20 mW; accepts a positive limit up to
+  3000 mW (the highest verified returned meter range). Every positive raw sample
+  is checked, independently of the mean. Target values must fit this ceiling.
+  Limits above 30 mW select the meter's `AUTO` range; lower limits use `30.0mW`.
+  This configures the GUI workflows; command-line tools retain their own options.
+- **PI stage velocity:** defaults to `Keep controller velocity` (zero). A positive
+  value sets and verifies VEL, without moving, while the axis is on target.
+  The manual range extends to PI's 500 mm/s unloaded rating for V-408.132020;
+  the controller may reject a speed above its configured limit. This does not
+  establish a safe loaded speed for the mounted probe. The automatic startup
+  cap remains separate at 20 mm/s. The remembered value
+  also applies on the next connection. Selecting Keep does not restore an older
+  velocity; choose an explicit lower value to reduce speed.
+
+Restore Safe Defaults restores 20 mW and Keep controller velocity. Hardware
+identity, shutter mapping, motion limits/homing, PI travel limits/driver
+tolerance, and meter raw-status filtering remain in reviewed configuration.
+Optical-order selection is not implemented: probe sessions and interlocks still
+assume shutter before probe, despite the operator-reported reversed layout.
 
 The `Calibration` tab maps a strictly bounded, operator-reviewed waveplate
 interval. Hardware execution requires confirmation, uses one persistent probe
@@ -195,9 +319,9 @@ be changed while streaming. Background capture enables subtraction, and
 `Save displayed spectrum` writes a pickle-free `.npz` under
 `results/live_spectrometer` unless another directory is selected. In Hardware
 mode the corresponding controls acquire from the connected Ocean SR; in
-Simulation mode they remain synthetic. Hardware live view publishes every
-completed acquisition immediately; there is no additional refresh delay. The
-refresh-interval field applies only to Simulation mode.
+Simulation mode they remain synthetic. Hardware live acquisition runs without
+an extra delay; the GUI plots only the newest frame at up to 10 updates per
+second. The refresh-interval field applies only to Simulation mode.
 
 The same tab contains alignment motion and power controls. In simulation,
 `Set target power` adjusts the synthetic waveplate/power state and `Measure

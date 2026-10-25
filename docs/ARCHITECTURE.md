@@ -37,6 +37,45 @@ temporarily owns the Qt worker event loop, GUI interactions place small commands
 the worker processes them between acquisitions. Stop is a thread-safe event.
 This design keeps thread-affine Ocean/Ophir drivers off the GUI thread.
 
+Live spectra cross through a lock-protected single-frame mailbox in
+`HardwareWorker`, rather than a queued Qt signal per acquisition. A GUI-owned
+100 ms timer takes the newest pending raw/display/metadata tuple; a final frame
+is consumed when live view finishes. This bounds pending display memory and
+event traffic regardless of acquisition speed. Plotting reuses one Line2D and
+recalculates limits without rebuilding axes. Detector acquisition, live safety
+checks, and scan persistence remain on their existing worker paths.
+GUI Start immediately displays/logs the pending request. Failures retain their
+reason on the live status and log a traceback. Only Ocean configuration,
+acquisition, or malformed spectrum errors release the Ocean handle; unrelated
+UI/command failures do not masquerade as USB loss. Passive live view requires
+only the spectrometer in both Hardware and Simulation modes. Experiment scans
+retain their probe-out guard; live view never moves a stage or opens the shutter
+automatically. Failed optional readbacks appear as unknown in status snapshots.
+The GUI shares one readiness predicate between Start validation and disabled
+button explanations. A GUI-only frame-age watchdog reports stalled acquisition
+after allowing for integration time and averaging; it never performs USB calls
+or forcibly interrupts the worker. Ocean connection and live startup explicitly
+select normal trigger mode (0), avoiding inherited external-trigger waits.
+
+`gui/spectrum_plot_interaction.py` owns Alignment mouse callbacks independently
+of Qt/hardware. It scales y-limits from an axis drag and selects an actual
+visible sample from the existing displayed Line2D. One reusable scatter marker
+uses a cached plot background for blitting; it is excluded from spectrum
+autoscaling. The main window updates explicit Y fields and labels beneath the
+canvas, and refreshes cursor selection whenever a new displayed frame arrives.
+The draw-event callback caches the clean background and draws the marker into
+the existing renderer only. It must never call blit, repaint, draw, draw_idle,
+or process events: QtAgg may invoke it inside Qt paintEvent. Mouse-driven
+blitting happens outside that callback, preventing recursive Qt painting.
+The interaction helper pans and scales in axis-transform coordinates, so the
+same controls work for linear/logarithmic views. Log masking is applied only
+to plotted intensities. Immutable snapshots now include cached instrument
+model, selected backend, and accepted exposure range. Backend choice is a
+worker-owned disconnected-only setting. The Ocean driver caches calibration
+per session, commits validated exposure metadata after vendor acceptance, and
+offers cancellable software averaging without returning partial frames.
+Paused saves execute on the idle worker rather than a dormant live queue.
+
 Real manual power measurement is refused during live view and delegates the
 complete sequence to `RetractablePowerProbe`. Raw traces are persisted before
 statistics/safety acceptance. Simulation continues to model the same final
@@ -52,9 +91,38 @@ completed measurements remain loadable.
 Target-power blocks create one persistent `RetractablePowerProbe` session.
 The bounded controller moves only inside the operator-entered monotonic branch,
 and its callback durably saves every endpoint/candidate attempt and trace. The
-session retracts before sample acquisition. An optional compatible Malus-law
-file affects only the first candidate; fresh endpoints and measured feedback
-remain authoritative.
+session retracts before sample acquisition. By default the controller measures
+fresh endpoints, and an optional compatible Malus-law file supplies a candidate.
+GUI scans can seed successive targets with previous measured observations from
+the same scan. Historical points propose at most two bounded, non-extrapolated
+local candidates; only a fresh trace can satisfy the target. A large discrepancy
+(more than three configured tolerances), an invalid model, or failed local
+convergence falls back to fresh endpoints. Hardware and unsafe-reading errors
+propagate immediately rather than triggering retries. Each GUI run owns its
+prediction cache; a pause invalidates it, and feedback older than ten minutes
+since the last successful target is ignored. Manual targeting and CLI workflows
+continue to use the default fresh-endpoint path.
+
+The Ocean driver's optional `acquire_with_progress` publishes an owned partial
+average after each detector read, without adding exposures or changing the
+final average. `Acquisition` forwards the callback inside its existing guarded
+shutter-open/finally-close sequence. Scan previews use a separate lock-protected
+single-frame mailbox in `HardwareWorker` and a GUI-owned 100 ms timer. They are
+`ScanPreview` presentation objects, never `Measurement` objects, and cannot
+change persistence, completed counts, SEM, or harmonic data. The spectrum plot
+overlays the provisional current spectrum on the completed replicate mean;
+completion/error discards obsolete previews. Simulation supports the same
+preview contract. Drivers without progressive acquisition retain their normal
+completed-spectrum path.
+
+Hardware GUI scans append monotonic phase records to `timings.jsonl`, flushing
+each phase, including failures. Detector acquisition, probe guard, shutter
+opening/settling/closure, sample/waveplate motion, complete power targets,
+power trace acquisition/saving, pre-acquisition checks, pauses, saving and
+result publication are timed. Power trace records include the configured
+sampling/settling durations; actual streaming duration remains in the canonical
+trace metadata. Nested phases overlap and must not be summed with their parents.
+Diagnostic write errors are logged without changing safety or data acquisition.
 
 Manual Alignment targeting receives the same validated branch fields in a
 `TargetPowerRequest`, requires GUI confirmation, and creates its own format-5
@@ -243,6 +311,13 @@ only a structural adapter, so the driver can be reused with another project's
 configuration. The Ophir driver's `PowerSample`, `PowerStatistics`, and
 `PowerTrace` models are vendor-independent, while its COM runtime and clocks can
 be injected for hardware-free use.
+The default Ophir COM factory prefers pywin32 Dispatch and checks `ScanUSB`
+method lookup before discovery. If creation/lookup fails, it lazily loads the
+installed StarLab 4.00 x64 DLL through comtypes `GetModule`/`CreateObject`,
+stops all streams and closes all handles on the fallback object, then returns
+it to the existing serial/identity/configuration path. USB discovery and later
+device errors do not trigger a second connection attempt. Both backends retain
+the same owner-thread and per-handle cleanup rules.
 `hardware/power_probe.py:RetractablePowerProbe` is the experiment-specific
 optical interlock around them. One-shot acquisition closes and verifies the
 shutter, inserts and verifies the probe, opens and samples, then closes and
@@ -255,7 +330,7 @@ upstream shutter closure cannot be verified.
 Because the configured stage is physically marked `installed=True`,
 `HardwareManager` manages and retracts it even when meter sampling is disabled.
 Construction fails before any connection while its in/out positions are unset.
-After PI connection it applies the configured 1 mm/s maximum startup velocity
+After PI connection it applies the configured maximum startup velocity (currently 20 mm/s)
 (lowering and verifying a faster live value, retaining an already slower one),
 then performs reference-gated motor/servo preparation and a verified safe
 retraction. It never performs reference/home motion.
@@ -543,6 +618,40 @@ Ophir Juno presence is checked with `ScanUSB` before querying the live identity.
 Every `snapshot_changed` emission also updates the worker's comparison cache;
 otherwise a newly disconnected snapshot could be incorrectly suppressed when
 it happened to equal an older pre-connection state.
+
+During hardware live view, the blocking acquisition loop prevents that idle
+timer from running. The loop therefore reuses the read-only device health
+checks for shutter, PI stage, and both rotation stages between frames, at most
+once per second. It publishes only changed snapshots, without parallel device
+access, extra USB enumeration, power sampling, motion, or automatic reconnects.
+These snapshots update the same Devices, Alignment, and safety displays as the
+idle timer. Shutter readback is shared within a snapshot and distinguishes
+verified open, verified closed, and unknown. Probe position remains informational
+during live view; insertion or disconnection does not stop the stream. Long
+integrations defer state refresh until the next frame boundary. Automated
+scans/calibrations continue to publish at their existing operation boundaries.
+
+The main window uses one shared position-control builder/updater for all six
+manual rotation/PI targets across Devices and Alignment. Each pairs a live
+readout with an editable target and a readback-copy action. Snapshot updates
+seed/follow targets only until edited, block value-change signals when assigning
+readback, and never overwrite focused input. Copying explicitly resumes
+following. Disconnected, non-finite, or unsupported readbacks cannot seed a
+numeric target. Scan/calibration/targeting configuration is outside this path.
+
+GUI operator settings carry one experiment power ceiling into request
+validation and backend enforcement. Scan/manual-target requests must match the
+active backend ceiling; settings changes are refused while busy. Every valid
+positive raw sample is checked against it. Attempts and run/calibration
+configuration retain the applied ceiling. Above 30 mW the verified meter AUTO
+range replaces the fixed 30.0mW range; invalid-status semantics are unchanged.
+The PI operator velocity override is separate from the conservative startup
+ceiling: zero preserves live speed, while a positive, explicit value uses VEL
+and verified qVEL on an on-target axis up to PI's 500 mm/s unloaded rating for
+V-408.132020. GUI range, saved-setting validation, backend, and driver share the
+manufacturer-rating helper; controller rejection/readback remain authoritative
+if its configured limit is lower. The automatic startup cap stays separate.
+Both operations execute on the hardware worker and issue no motion commands.
 
 The Ocean driver imports python-seabreeze only inside an explicit connection
 request. `SpectrometerConfig.backend` selects `pyseabreeze`, `cseabreeze`, or

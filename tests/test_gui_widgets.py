@@ -19,6 +19,78 @@ from gui.campaign_project import CampaignProject
 from gui.main_window import CampaignMainWindow
 
 
+def check_position_controls(window: CampaignMainWindow) -> None:
+    """Every manual target has live readback without clobbering pending moves."""
+
+    original = window._latest_snapshot
+    controls = window._position_controls
+    assert len(controls) == 6
+    assert {key for key, _, _, _ in controls} == {"waveplate", "sample", "power_meter_stage"}
+    commands = []
+
+    def stage_command(*args):
+        commands.append(args)
+
+    def probe_command(*args):
+        commands.append(args)
+
+    window.move_stage_requested.connect(stage_command)
+    window.move_probe_absolute_requested.connect(probe_command)
+    window.tabs.setFocus()
+    scan_fields = (window.calibration_start, window.calibration_stop,
+                   window.sample_range_start, window.sample_range_stop,
+                   window.target_branch_min, window.target_branch_max)
+    scan_values = [field.value() for field in scan_fields]
+
+    def readback(angle: float, position: float):
+        return replace(original, devices=tuple(
+            replace(device, value=f"{position:.4f} mm" if device.key == "power_meter_stage"
+                    else f"{angle:.4f} deg")
+            if device.key in {"waveplate", "sample", "power_meter_stage"} else device
+            for device in original.devices
+        ))
+
+    try:
+        for _, target, _, _ in controls:
+            target.setProperty("follow_current_position", True)
+        for angle, position in ((22.0, -3.0), (23.5, -2.0)):
+            window._show_snapshot(readback(angle, position))
+            for key, target, current, button in controls:
+                expected = position if key == "power_meter_stage" else angle
+                assert target.value() == expected
+                assert f"{expected:.4f}" in current.text()
+                assert button.isEnabled()
+                assert target.prefix() == "Move to: "
+
+        for key, target, _, _ in controls:
+            target.setValue(5.5 if key == "power_meter_stage" else 44.5)
+        window._show_snapshot(readback(24.0, -1.0))
+        for key, target, current, button in controls:
+            assert target.value() == (5.5 if key == "power_meter_stage" else 44.5)
+            assert f"{-1.0 if key == 'power_meter_stage' else 24.0:.4f}" in current.text()
+            button.click()
+            assert target.value() == (-1.0 if key == "power_meter_stage" else 24.0)
+
+        window._show_snapshot(readback(25.0, 0.0))
+        for key, target, _, _ in controls:
+            assert target.value() == (0.0 if key == "power_meter_stage" else 25.0)
+        unavailable = replace(original, devices=tuple(
+            replace(device, connection=type(device.connection).DISCONNECTED)
+            for device in original.devices
+        ))
+        window._show_snapshot(unavailable)
+        for key, target, current, button in controls:
+            assert current.text() == "Current: disconnected"
+            assert not button.isEnabled()
+            assert target.value() == (0.0 if key == "power_meter_stage" else 25.0)
+        assert [field.value() for field in scan_fields] == scan_values
+        assert not commands
+    finally:
+        window.move_stage_requested.disconnect(stage_command)
+        window.move_probe_absolute_requested.disconnect(probe_command)
+        window._show_snapshot(original)
+
+
 def main() -> None:
     application = QApplication.instance() or QApplication([])
     window = CampaignMainWindow()
@@ -28,7 +100,7 @@ def main() -> None:
     assert "HARDWARE" in window.windowTitle()
     assert window._mode == "hardware"
     assert "physical hardware" in window.manual_controls_group.title()
-    assert "physical Ocean SR" in window.live_controls_group.title()
+    assert "physical Ocean" in window.live_controls_group.title()
     assert "simulat" not in window.run_button.text().lower()
     assert "simulat" not in window.calibration_run_button.text().lower()
     assert window.tabs.count() == 7
@@ -70,6 +142,22 @@ def main() -> None:
     assert window.run_button.isEnabled() is True
     assert window.devices_open_shutter.isEnabled()
     assert window.worker._last_health_snapshot.all_connected
+    # External controls change the backend state without issuing GUI commands.
+    window.worker.backend.waveplate_angle_deg = 17.5
+    window.worker.backend.shutter_closed = False
+    deadline = time.monotonic() + 2.5
+    while (
+        window._latest_snapshot.shutter_closed is not False
+        or "17.500 deg" not in window.alignment_hardware_status.text()
+    ):
+        application.processEvents()
+        if time.monotonic() > deadline:
+            raise AssertionError("Manual stage/shutter changes did not reach the GUI.")
+        time.sleep(0.01)
+    assert window.shutter_badge.text() == "SHUTTER  OPEN"
+    shutter_row = window._device_table_keys.index("shutter")
+    assert window.device_table.item(shutter_row, 3).text() == "OPEN"
+    window.worker.backend.shutter_closed = True
     for key in window.worker.backend._device_connections:
         window.worker.backend._device_connections[key] = False
     deadline = time.monotonic() + 2.5
@@ -92,6 +180,7 @@ def main() -> None:
             raise AssertionError("Reconnect after idle health loss did not complete.")
         time.sleep(0.01)
     connected_snapshot = window._latest_snapshot
+    check_position_controls(window)
     spectrometer_row = window._device_table_keys.index("spectrometer")
     connect_widget = window.device_table.cellWidget(spectrometer_row, 5)
     window._show_snapshot(connected_snapshot)
@@ -389,21 +478,36 @@ def main() -> None:
     }
     assert window.safe_button.isEnabled() is False
     assert window.live_start_button.isEnabled() is False
+    assert "Connect the spectrometer" in window.live_readiness.text()
     assert window.devices_open_shutter.isEnabled() is False
     assert window.live_refresh.isEnabled() is False
-    assert "every spectrum" in window.live_refresh.toolTip()
+    assert "10 times per second" in window.live_refresh.toolTip()
     partially_connected = replace(
         window._latest_snapshot,
         devices=tuple(
             replace(device, connection=type(device.connection).CONNECTED)
-            if device.key in {"spectrometer", "power_meter_stage"}
+            if device.key == "spectrometer"
             else device
             for device in window._latest_snapshot.devices
         ),
-        probe_out=True,
+        probe_out=None,
     )
     window._show_snapshot(partially_connected)
     assert window.live_start_button.isEnabled()
+    assert "Ready to start" in window.live_readiness.text()
+    window._show_snapshot(replace(partially_connected, probe_out=None))
+    assert window.live_start_button.isEnabled()
+    window._show_snapshot(replace(partially_connected, probe_out=False))
+    assert window.live_start_button.isEnabled()
+    window._show_snapshot(replace(partially_connected, devices=tuple(
+        replace(device, connection=type(device.connection).DISCONNECTED)
+        if device.key == "power_meter_stage" else device
+        for device in partially_connected.devices
+    ), probe_out=None))
+    assert window.live_start_button.isEnabled()
+    window._show_snapshot(replace(partially_connected, busy=True))
+    assert not window.live_start_button.isEnabled()
+    window._show_snapshot(partially_connected)
     assert not window.calibration_run_button.isEnabled()
     assert not window.run_button.isEnabled()
     assert window.tabs.isTabEnabled(6)
@@ -414,10 +518,16 @@ def main() -> None:
     window.probe_out_setting.setValue(-11.5)
     window.power_duration_setting.setValue(8.0)
     window.power_settle_setting.setValue(2.0)
+    window.maximum_power_setting.setValue(80.0)
+    assert window.pi_velocity_setting.maximum() == 500.0
+    window.pi_velocity_setting.setValue(500.0)
     window._apply_operator_settings()
     assert window._operator_settings["rotation_readback_tolerance_deg"] == 0.125
     assert window._operator_settings["probe_in_position_mm"] == 11.5
     assert window._operator_settings["power_measurement_duration_s"] == 8.0
+    assert window._operator_settings["maximum_power_mw"] == 80.0
+    assert window._operator_settings["pi_velocity_mm_s"] == 500.0
+    assert window._request_from_form().maximum_power_mw == 80.0
 
     with tempfile.TemporaryDirectory(prefix="gui_last_project_") as temporary:
         project = CampaignProject.create(Path(temporary) / "portable.risproject")
@@ -439,6 +549,10 @@ def main() -> None:
 
         window.settings = FakeSettings(project.path)
         window._settings_enabled = True
+        window.settings.values["operator/pi_velocity_mm_s"] = 500.0
+        assert window._load_operator_settings()["pi_velocity_mm_s"] == 500.0
+        window.settings.values["operator/pi_velocity_mm_s"] = 500.1
+        assert window._load_operator_settings()["pi_velocity_mm_s"] == 0.0
         window._open_last_project()
         assert window._project is not None
         assert window._project.path == project.path

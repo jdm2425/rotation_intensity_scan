@@ -9,6 +9,17 @@ from pathlib import Path
 from typing import Iterable
 
 from analysis.harmonic_analysis import HarmonicWindow
+from hardware.devices.spectrometer.spectrum import Spectrum
+
+DEFAULT_MAXIMUM_POWER_MW = 20.0
+MAXIMUM_POWER_SETTING_MW = 3_000.0
+
+
+def validate_power_limit(value: float) -> float:
+    limit = float(value)
+    if not math.isfinite(limit) or not 0 < limit <= MAXIMUM_POWER_SETTING_MW:
+        raise ValueError(f"Power limit must be positive and at most {MAXIMUM_POWER_SETTING_MW:g} mW.")
+    return limit
 
 
 class ConnectionState(StrEnum):
@@ -45,6 +56,9 @@ class GuiSnapshot:
     beam_power_mw: float | None = None
     busy: bool = False
     simulation: bool = True
+    spectrometer_model: str = ""
+    spectrometer_integration_limits_ms: tuple[float, float] | None = None
+    spectrometer_backend: str = ""
 
     @property
     def all_connected(self) -> bool:
@@ -79,6 +93,7 @@ class TargetPowerRequest:
     target_minimum_angle_step_deg: float = 0.02
     power_calibration_path: Path | None = None
     output_directory: Path = Path("results")
+    maximum_power_mw: float = DEFAULT_MAXIMUM_POWER_MW
 
     def __post_init__(self) -> None:
         numeric = (
@@ -90,8 +105,9 @@ class TargetPowerRequest:
         )
         if any(not math.isfinite(float(value)) for value in numeric):
             raise ValueError("Manual target-power settings must be finite.")
-        if not 0.0 < float(self.target_power_mw) <= 20.0:
-            raise ValueError("Target power must be above zero and at most 20 mW.")
+        limit = validate_power_limit(self.maximum_power_mw)
+        if not 0.0 < float(self.target_power_mw) <= limit:
+            raise ValueError(f"Target power must be above zero and at most {limit:g} mW.")
         if float(self.waveplate_max_deg) <= float(self.waveplate_min_deg):
             raise ValueError("Target-power branch maximum must exceed its minimum.")
         if self.monotonic_direction not in {"increasing", "decreasing"}:
@@ -134,8 +150,11 @@ class ScanRequest:
     power_calibration_path: Path | None = None
     driving_wavelength_nm: float = 2000.0
     harmonic_windows: tuple[HarmonicWindow, ...] = ()
+    maximum_power_mw: float = DEFAULT_MAXIMUM_POWER_MW
+    reuse_power_feedback: bool = True
 
     def __post_init__(self) -> None:
+        limit = validate_power_limit(self.maximum_power_mw)
         if self.rotation_target not in {"sample", "polarization_half_waveplate"}:
             raise ValueError(
                 "Rotation target must be sample or polarization_half_waveplate."
@@ -155,9 +174,9 @@ class ScanRequest:
         ):
             raise ValueError("Target powers must be positive.")
         if self.intensity_mode == "target_power_mw" and any(
-            value > 20.0 for value in self.intensity_values
+            value > limit for value in self.intensity_values
         ):
-            raise ValueError("Target powers cannot exceed the 20 mW safety ceiling.")
+            raise ValueError(f"Target powers cannot exceed the {limit:g} mW power limit.")
         if self.intensity_mode == "target_power_mw":
             if not math.isfinite(float(self.waveplate_min_deg)) or not math.isfinite(
                 float(self.waveplate_max_deg)
@@ -232,6 +251,20 @@ class ScanRequest:
             if self.rotation_target == "sample"
             else "Polarisation HWP mount angle"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ScanPreview:
+    """A provisional exposure average, never a persisted Measurement."""
+
+    spectrum: Spectrum
+    series_value: float
+    sample_angle_deg: float
+    replicate_index: int
+    averages_completed: int
+    averages_total: int
+    completed_spectra: int
+    total_spectra: int
 
 
 @dataclass(frozen=True, slots=True)

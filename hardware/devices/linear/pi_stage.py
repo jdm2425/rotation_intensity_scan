@@ -5,7 +5,8 @@ does not run PI's startup helper, select a stage database entry, reference an
 axis, phase-find a motor, redefine its position, or write persistent
 parameters.  The only state-changing preparation it exposes is an explicit,
 reference-gated request to enable the motor and servo, plus a verified request
-to reduce the active velocity to a configured value.
+to reduce the active velocity to a configured startup value. Explicit operator
+velocity changes are bounded separately by the stage manufacturer's rating.
 
 ``PIPython`` is imported only when a real device is constructed.  Supplying a
 fake GCS device or factory therefore keeps unit tests entirely hardware-free.
@@ -31,6 +32,22 @@ DEFAULT_CONTROLLER_MODEL = "C-891.120200"
 DEFAULT_CONTROLLER_SERIAL = "118054611"
 DEFAULT_CONTROLLER_FAMILY = "C-891"
 DEFAULT_AXIS = "1"
+
+
+def stage_maximum_velocity_mm_s(stage_model: str | None) -> float:
+    """Return the verified PI unloaded velocity rating for a supported stage.
+
+    Source: PI V-408 datasheet, 2025-04-14 (V-408.132020: 500 mm/s).
+    https://www.physikinstrumente.com/en/?downloadFileUid=2718&downloadUid=4621&type=5600
+    The controller may enforce a lower limit; VEL rejection and readback remain
+    authoritative. This rating is separate from the application's startup cap.
+    """
+
+    if stage_model == "V-408.132020":
+        return 500.0
+    raise ValueError(
+        f"No verified PI maximum velocity is configured for stage {stage_model!r}."
+    )
 
 
 class PIStageError(HardwareError):
@@ -583,6 +600,35 @@ class PILinearStage(HardwareDevice):
         if snapshot.referenced is not True:
             raise PIStageStateError("PI reference workflow ended without FRF? = true.")
         return snapshot
+
+    def set_velocity_mm_s(self, velocity_mm_s: float) -> float:
+        """Apply an explicit operator velocity, verify readback, and issue no motion."""
+
+        target = _finite_float(velocity_mm_s, field_name="velocity_mm_s")
+        ceiling = stage_maximum_velocity_mm_s(self.config.configured_stage_model)
+        if target <= 0 or target > ceiling:
+            raise ValueError(
+                f"PI velocity must be positive and at most {ceiling:g} mm/s "
+                f"for {self.config.configured_stage_model} (PI unloaded rating)."
+            )
+        with self._motion_lock:
+            self.require_connection()
+            if not self._required_bool_query("qONT"):
+                raise PIStageStateError("Wait for the PI axis to reach its target before changing velocity.")
+            try:
+                self._command("VEL", self.axis, target)
+            except Exception as exc:
+                raise PIStageStateError(
+                    f"PI controller rejected operator velocity {target:g} mm/s for axis {self.axis!r}."
+                ) from exc
+            observed = self._required_float_query("qVEL")
+            if not math.isclose(observed, target, rel_tol=1e-6, abs_tol=1e-9):
+                raise PIStageStateError(
+                    f"PI velocity readback {observed:g} mm/s does not match requested {target:g} mm/s."
+                )
+            self.refresh_snapshot()
+            logger.info("%s: operator velocity set to %.6g mm/s", self.name, observed)
+            return observed
 
     def apply_configured_velocity(self) -> float | None:
         """

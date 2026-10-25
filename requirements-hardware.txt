@@ -8,3 +8,4 @@ pylablib==1.4.5
 seabreeze[pyseabreeze]==2.11.0
 PIPython==2.11.0.6
 pywin32==312
+comtypes==1.4.17

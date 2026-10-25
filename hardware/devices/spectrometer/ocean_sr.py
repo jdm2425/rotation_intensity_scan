@@ -123,6 +123,9 @@ class OceanSR:
         )
 
         self._device = None
+        self._wavelengths: np.ndarray | None = None
+        self._integration_limits_ms: tuple[float, float] | None = None
+        self.model = "Ocean spectrometer"
         self._active_backend: str | None = None
         self._list_devices: Callable[[], list[Any]] | None = None
         self._shutdown_backend: Callable[[], None] | None = None
@@ -203,12 +206,22 @@ class OceanSR:
                     self._active_backend = backend
                     self._list_devices = list_devices
                     self._shutdown_backend = shutdown_backend
+                    self.model = str(getattr(device, "model", "Ocean spectrometer"))
+                    limits = getattr(device, "integration_time_micros_limits", None)
+                    self._integration_limits_ms = (
+                        (int(limits[0]) / 1000.0, (int(limits[1]) - 1) / 1000.0)
+                        if limits is not None else None
+                    )
+                    self._wavelengths = None
+                    self.prepare_for_acquisition()
                     self.set_integration_time(self.integration_time_ms)
                 except Exception as exc:
                     self._device = None
                     self._active_backend = None
                     self._list_devices = None
                     self._shutdown_backend = None
+                    self._integration_limits_ms = None
+                    self._wavelengths = None
                     if device is not None:
                         try:
                             device.close()
@@ -245,7 +258,15 @@ class OceanSR:
             "integration_time_ms": self.integration_time_ms,
             "configured_backend": self.backend,
             "active_backend": self.active_backend,
+            "model": self.model,
+            "integration_time_limits_ms": self.integration_time_limits_ms,
         }
+
+    @property
+    def integration_time_limits_ms(self) -> tuple[float, float] | None:
+        """Backend-reported limits, excluding its ambiguous upper endpoint by 1 us."""
+
+        return self._integration_limits_ms
     def disconnect(self):
 
         if not self.connected:
@@ -259,6 +280,8 @@ class OceanSR:
             self._device.close()
         finally:
             self._device = None
+            self._wavelengths = None
+            self._integration_limits_ms = None
             self._active_backend = None
             self._list_devices = None
             shutdown_backend = self._shutdown_backend
@@ -269,6 +292,26 @@ class OceanSR:
     # ------------------------------------------------------------------
     # Configuration
     # ------------------------------------------------------------------
+
+    def prepare_for_acquisition(self) -> None:
+        """Select normal/software acquisition instead of an inherited external trigger.
+
+        SeaBreeze trigger mode 0 is normal mode, including the Ocean SR OBP2
+        implementation. This project does not use external detector triggers.
+        Reapply on live start as well as connect; another application may have
+        changed the instrument configuration before ownership was transferred.
+        """
+
+        if not self.connected:
+            raise RuntimeError("Spectrometer not connected.")
+        try:
+            self._device.trigger_mode(0)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not select normal acquisition mode for {self.serial}: {exc}. "
+                "Close OceanView and any other spectrometer software, then reconnect."
+            ) from exc
+        logger.info("Ocean spectrometer %s: normal trigger mode selected.", self.serial)
 
     def set_integration_time(
         self,
@@ -284,16 +327,23 @@ class OceanSR:
                 "Spectrometer not connected."
             )
 
-        self.integration_time_ms = float(
-            integration_time_ms
-        )
-
-        self._device.integration_time_micros(
-            int(
-                self.integration_time_ms
-                * 1000
-            )
-        )
+        requested = float(integration_time_ms)
+        if not np.isfinite(requested) or requested <= 0:
+            raise ValueError("Integration time must be finite and positive.")
+        micros = int(round(requested * 1000))
+        accepted_ms = micros / 1000.0
+        if self.integration_time_limits_ms is not None:
+            low, high = self.integration_time_limits_ms
+            if not low <= accepted_ms <= high:
+                raise ValueError(
+                    f"{self.model} accepts {low:g}–{high:g} ms integration time; "
+                    f"requested {requested:g} ms. Use averaging for a longer total acquisition."
+                )
+        elif micros < 1:
+            raise ValueError("Integration time must be at least 1 microsecond.")
+        self._device.integration_time_micros(micros)
+        # Commit only after the device accepted the command.
+        self.integration_time_ms = accepted_ms
 
     # ------------------------------------------------------------------
     # Acquisition
@@ -313,45 +363,90 @@ class OceanSR:
             Number of spectra to average.
         """
 
+        spectrum = self._acquire(averages=averages, stop_requested=None)
+        assert spectrum is not None
+        return spectrum
+
+    def acquire_interruptible(
+        self, *, averages: int = 1, stop_requested: Callable[[], bool],
+    ) -> Spectrum | None:
+        """Stop between detector reads; never return a partially averaged frame."""
+
+        return self._acquire(averages=averages, stop_requested=stop_requested)
+
+    def _acquire(
+        self, *, averages: int, stop_requested: Callable[[], bool] | None,
+        on_progress: Callable[[Spectrum, int, int], None] | None = None,
+    ) -> Spectrum | None:
         if not self.connected:
 
             raise RuntimeError(
                 "Spectrometer not connected."
             )
+        if stop_requested is not None and stop_requested():
+            return None
 
         averages = max(
             1,
             int(averages),
         )
 
-        wavelengths = np.asarray(
-            self._device.wavelengths()
-        )
+        if self._wavelengths is None:
+            wavelengths = np.asarray(self._device.wavelengths(), dtype=float).copy()
+            if wavelengths.ndim != 1 or not wavelengths.size or not np.isfinite(wavelengths).all():
+                raise RuntimeError("Spectrometer returned invalid wavelength calibration.")
+            wavelengths.setflags(write=False)
+            self._wavelengths = wavelengths
 
         summed = None
 
-        for _ in range(averages):
+        for index in range(averages):
+            if stop_requested is not None and stop_requested():
+                return None
 
-            counts = np.asarray(
-                self._device.intensities(
-                    correct_dark_counts=False,
-                    correct_nonlinearity=False,
-                ),
-                dtype=float,
-            )
+            try:
+                counts = np.asarray(
+                    self._device.intensities(
+                        correct_dark_counts=False,
+                        correct_nonlinearity=False,
+                    ),
+                    dtype=float,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Spectrum read failed for {self.serial}: {exc}. "
+                    "Close OceanView and any other spectrometer software, then reconnect."
+                ) from exc
+
+            if counts.shape != self._wavelengths.shape or not np.isfinite(counts).all():
+                raise RuntimeError("Spectrometer returned a mismatched or non-finite intensity array.")
 
             if summed is None:
 
-                summed = counts
+                summed = counts.copy()
 
             else:
 
                 summed += counts
 
+            if on_progress is not None:
+                # Own the arrays so preview consumers cannot alter saved data.
+                on_progress(Spectrum(
+                    wavelengths=self._wavelengths.copy(),
+                    intensities=summed / (index + 1),
+                    integration_time_ms=self.integration_time_ms,
+                    serial=self.serial,
+                    averages=index + 1,
+                    dark_corrected=False,
+                    nonlinearity_corrected=False,
+                ), index + 1, averages)
+
+        if stop_requested is not None and stop_requested():
+            return None
         intensities = summed / averages
 
         return Spectrum(
-            wavelengths=wavelengths,
+            wavelengths=self._wavelengths.copy(),
             intensities=intensities,
             integration_time_ms=self.integration_time_ms,
             serial=self.serial,
@@ -363,6 +458,15 @@ class OceanSR:
     # ------------------------------------------------------------------
     # Convenience
     # ------------------------------------------------------------------
+
+    def acquire_with_progress(
+        self, *, averages: int = 1,
+        on_progress: Callable[[Spectrum, int, int], None],
+    ) -> Spectrum:
+        """Acquire normally, publishing a partial average after each exposure."""
+        spectrum = self._acquire(averages=averages, stop_requested=None, on_progress=on_progress)
+        assert spectrum is not None
+        return spectrum
 
     @property
     def pixels(self) -> int:

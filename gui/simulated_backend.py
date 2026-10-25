@@ -20,6 +20,7 @@ from gui.state import (
     GuiSnapshot,
     LiveViewRequest,
     ScanRequest,
+    ScanPreview,
 )
 from hardware.devices.spectrometer.spectrum import Spectrum
 
@@ -72,7 +73,7 @@ class SimulatedCampaignBackend:
             "waveplate": f"{self.waveplate_angle_deg:.3f} deg",
             "sample": f"{self.sample_angle_deg:.3f} deg",
             "shutter": "CLOSED" if self.shutter_closed else "OPEN",
-            "spectrometer": "Ready" if self.connected else "Not available",
+            "spectrometer": "Ready" if self._device_connections["spectrometer"] else "Not available",
             "power_meter_stage": "OUT" if self.probe_out else "IN",
             "power_meter": (
                 "--" if self.beam_power_mw is None else f"{self.beam_power_mw:.3f} mW"
@@ -331,7 +332,9 @@ class SimulatedCampaignBackend:
     ) -> None:
         """Continuously publish synthetic raw and displayed spectra."""
 
-        self._require_idle()
+        if not self._device_connections["spectrometer"]:
+            raise RuntimeError("Simulated spectrometer is not connected.")
+        self._require_not_busy()
         self.busy = True
         self._live_stop.clear()
         self._clear_live_commands()
@@ -537,6 +540,10 @@ class SimulatedCampaignBackend:
         )
         return displayed
 
+    def save_live_snapshot(self, output_directory: Path, publish_log: LogCallback) -> None:
+        self._require_not_busy()
+        self._save_live_spectrum(output_directory, publish_log)
+
     def _save_live_spectrum(self, output_directory: Path, publish_log: LogCallback) -> None:
         spectrum = self._live_display_spectrum
         if spectrum is None:
@@ -580,6 +587,7 @@ class SimulatedCampaignBackend:
         publish_measurement: MeasurementCallback,
         publish_log: LogCallback,
         publish_run_directory=None,
+        publish_preview=None,
     ) -> bool:
         """Run a short deterministic scan and return True if completed."""
 
@@ -617,6 +625,7 @@ class SimulatedCampaignBackend:
                         "spectra_per_point": request.spectra_per_point,
                         "integration_time_ms": request.integration_time_ms,
                         "averages": request.averages,
+                        "reuse_power_feedback": request.reuse_power_feedback,
                         "acquire_background": request.acquire_background,
                         "power_calibration_file": (
                             None
@@ -690,6 +699,22 @@ class SimulatedCampaignBackend:
                                 request=request,
                                 replicate_index=replicate_index,
                             )
+                            if publish_preview is not None:
+                                for count in range(1, request.averages + 1):
+                                    spectrum = measurement.spectrum
+                                    partial = Spectrum(
+                                        wavelengths=spectrum.wavelengths.copy(),
+                                        intensities=spectrum.intensities.copy(),
+                                        integration_time_ms=request.integration_time_ms,
+                                        serial=spectrum.serial, averages=count,
+                                    )
+                                    publish_preview(ScanPreview(
+                                        spectrum=partial, series_value=float(intensity_value),
+                                        sample_angle_deg=float(sample_angle),
+                                        replicate_index=replicate_index,
+                                        averages_completed=count, averages_total=request.averages,
+                                        completed_spectra=completed, total_spectra=request.total_spectra,
+                                    ))
                             self.shutter_closed = True
                             writer.save_result(measurement)
                             completed += 1

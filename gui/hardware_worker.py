@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+from pathlib import Path
+
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from gui.simulated_backend import SimulatedCampaignBackend
 from gui.spectrometer_backend import PIReferenceRequired, SpectrometerCampaignBackend
-from gui.state import CalibrationRequest, LiveViewRequest, ScanRequest, TargetPowerRequest
+from gui.state import (
+    CalibrationRequest, DEFAULT_MAXIMUM_POWER_MW, LiveViewRequest, ScanRequest, TargetPowerRequest,
+)
 from hardware.config import POWER_METER_STAGE
+
+logger = logging.getLogger(__name__)
 
 
 class HardwareWorker(QObject):
@@ -18,7 +26,6 @@ class HardwareWorker(QObject):
     log_message = Signal(str)
     operation_failed = Signal(str)
     scan_finished = Signal(bool)
-    live_spectrum_acquired = Signal(object, object, object)
     live_finished = Signal()
     mode_changed = Signal(str)
     pi_reference_required = Signal(str)
@@ -34,6 +41,7 @@ class HardwareWorker(QObject):
         # real drivers remain lazy until an explicit Connect action.
         self.backend = SpectrometerCampaignBackend()
         self.mode = "hardware"
+        self.spectrometer_backend_name = self.backend.spectrometer_backend_name
         self.operator_settings = {
             "rotation_readback_tolerance_deg": 0.05,
             "saturation_warning_counts": 65_535.0,
@@ -42,9 +50,15 @@ class HardwareWorker(QObject):
             "power_measurement_duration_s": 10.0,
             "power_settle_time_s": 3.0,
             "power_poll_interval_s": 0.1,
+            "maximum_power_mw": DEFAULT_MAXIMUM_POWER_MW,
+            "pi_velocity_mm_s": 0.0,
         }
         self._health_timer: QTimer | None = None
         self._last_health_snapshot = None
+        self._live_frame_lock = threading.Lock()
+        self._latest_live_frame: tuple[object, object, dict] | None = None
+        self._scan_preview_lock = threading.Lock()
+        self._latest_scan_preview = None
         # Every backend path emits through this signal. Keep the comparison
         # cache synchronized with event-driven snapshots as well as timer polls.
         self.snapshot_changed.connect(self._remember_snapshot)
@@ -108,6 +122,8 @@ class HardwareWorker(QObject):
             else SpectrometerCampaignBackend()
         )
         self.mode = mode
+        if mode == "hardware":
+            self.backend.set_spectrometer_backend(self.spectrometer_backend_name)
         self.backend.set_operator_settings(self.operator_settings)
         self._last_health_snapshot = None
         self.mode_changed.emit(mode)
@@ -119,11 +135,24 @@ class HardwareWorker(QObject):
 
     @Slot(object)
     def set_operator_settings(self, settings: dict[str, float]) -> None:
-        self.operator_settings = dict(settings)
+        def apply_settings() -> None:
+            self.backend.set_operator_settings(settings)
+            self.operator_settings = dict(settings)
+            self.snapshot_changed.emit(self.backend.snapshot())
+
         self._execute(
             "Apply operator settings",
-            lambda: self.backend.set_operator_settings(self.operator_settings),
+            apply_settings,
         )
+
+    @Slot(str)
+    def set_spectrometer_backend(self, backend: str) -> None:
+        def apply() -> None:
+            if self.mode == "hardware":
+                self.backend.set_spectrometer_backend(backend)
+            self.spectrometer_backend_name = backend
+            self.snapshot_changed.emit(self.backend.snapshot())
+        self._execute("Select spectrometer driver", apply)
 
     @Slot()
     def connect_all(self) -> None:
@@ -341,6 +370,7 @@ class HardwareWorker(QObject):
 
     @Slot(object)
     def run_scan(self, request: ScanRequest) -> None:
+        self.take_scan_preview()
         try:
             completed = self.backend.run_scan(
                 request,
@@ -348,6 +378,7 @@ class HardwareWorker(QObject):
                 publish_measurement=self.measurement_acquired.emit,
                 publish_log=self.log_message.emit,
                 publish_run_directory=self.run_directory_changed.emit,
+                publish_preview=self._store_scan_preview,
             )
         except Exception as error:
             self.operation_failed.emit(f"Scan failed: {error}")
@@ -359,6 +390,17 @@ class HardwareWorker(QObject):
         """Thread-safe immediate flag; callable while the worker loop is busy."""
 
         self.backend.request_cancel()
+
+    def _store_scan_preview(self, preview) -> None:
+        """Bound pending scan display data to one frame, independent of saves."""
+        with self._scan_preview_lock:
+            self._latest_scan_preview = preview
+
+    def take_scan_preview(self):
+        with self._scan_preview_lock:
+            preview = self._latest_scan_preview
+            self._latest_scan_preview = None
+        return preview
 
     def request_pause(self, paused: bool) -> None:
         """Thread-safe pause flag checked only at backend safe points."""
@@ -382,17 +424,34 @@ class HardwareWorker(QObject):
 
     @Slot(object)
     def run_live_view(self, request: LiveViewRequest) -> None:
+        self.take_live_frame()
         try:
+            self.log_message.emit("Live view requested; checking spectrometer connection.")
             self.backend.run_live_view(
                 request,
                 publish_snapshot=self.snapshot_changed.emit,
-                publish_spectrum=self.live_spectrum_acquired.emit,
+                publish_spectrum=self._store_live_frame,
                 publish_log=self.log_message.emit,
             )
         except Exception as error:
+            logger.exception("Live spectrometer failed")
             self.operation_failed.emit(f"Live spectrometer failed: {error}")
         finally:
             self.live_finished.emit()
+
+    def _store_live_frame(self, raw, displayed, metadata: dict) -> None:
+        """Keep one newest frame instead of queuing a Qt event for every exposure."""
+
+        with self._live_frame_lock:
+            self._latest_live_frame = (raw, displayed, metadata)
+
+    def take_live_frame(self) -> tuple[object, object, dict] | None:
+        """Transfer the newest frame to the GUI; no hardware calls occur here."""
+
+        with self._live_frame_lock:
+            frame = self._latest_live_frame
+            self._latest_live_frame = None
+        return frame
 
     def request_live_stop(self) -> None:
         self.backend.request_live_stop()
@@ -411,6 +470,12 @@ class HardwareWorker(QObject):
 
     def queue_live_save(self, output_directory) -> None:
         self.backend.queue_live_save(output_directory)
+
+    @Slot(object)
+    def save_live_snapshot(self, output_directory) -> None:
+        self._execute("Save paused spectrum", lambda: self.backend.save_live_snapshot(
+            Path(output_directory), self.log_message.emit,
+        ))
 
     def queue_live_stage_move(self, stage: str, position: float) -> None:
         self.backend.queue_live_stage_move(stage, position)

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import tempfile
+import json
+from dataclasses import replace
 import threading
 import time
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -19,6 +22,8 @@ from gui.state import (
 )
 from data.data_loader import load_experiment
 from hardware.devices.spectrometer.spectrum import Spectrum
+from hardware.devices.spectrometer.ocean_sr import OceanSR
+from tests.test_ocean_sr_health import BackendHarness
 from hardware.devices.power_meter.models import PowerSample, PowerTrace
 
 
@@ -41,6 +46,9 @@ class FakeSpectrometer:
     def set_integration_time(self, integration_time_ms: float) -> None:
         self.calls.append(("configure", threading.get_ident()))
         self.integration_time_ms = integration_time_ms
+
+    def prepare_for_acquisition(self) -> None:
+        self.calls.append(("normal_trigger", threading.get_ident()))
 
     def acquire(self, *, averages: int = 1) -> Spectrum:
         self.calls.append(("acquire", threading.get_ident()))
@@ -100,6 +108,9 @@ class FakePIStage:
         return self.refresh_snapshot()
     def move_absolute_mm(self, target): self.position_mm = float(target); self.calls.append("move")
     def halt(self): self.calls.append("halt")
+    def set_velocity_mm_s(self, value):
+        self.calls.append(("velocity", value))
+        return value
 
 
 class FakePowerMeter:
@@ -123,7 +134,333 @@ class FakePowerMeter:
         )
 
 
+def test_manual_readback_idle_and_live() -> None:
+    """Physical-control changes reach snapshots without software motion calls."""
+
+    backend = SpectrometerCampaignBackend(
+        spectrometer_factory=FakeSpectrometer,
+        stage_factory=FakeStage,
+        shutter_factory=FakeShutter,
+        pi_stage_factory=FakePIStage,
+        power_meter_factory=FakePowerMeter,
+    )
+    backend.connect_all(lambda snapshot: None)
+    waveplate = backend._stages["waveplate"]
+    sample = backend._stages["sample"]
+    shutter = backend._shutter
+    probe = backend._pi_stage
+    calls_before = [list(device.calls) for device in (waveplate, sample, shutter, probe)]
+    waveplate.position = 12.5
+    sample.position = -3.0
+    shutter.is_closed = False
+    snapshot, losses = backend.poll_idle_health()
+    assert not losses
+    values = {device.key: device.value for device in snapshot.devices}
+    assert values["waveplate"] == "12.5000 deg"
+    assert values["sample"] == "-3.0000 deg"
+    assert values["shutter"] == "OPEN"
+    assert snapshot.shutter_closed is False
+    backend._shutter = SimpleNamespace(connected=True, is_closed=False, is_open=False)
+    try:
+        unknown = backend.snapshot()
+        assert unknown.shutter_closed is None
+        assert next(d.value for d in unknown.devices if d.key == "shutter") == "--"
+    finally:
+        backend._shutter = shutter
+
+    snapshots, logs = [], []
+    clock = [0.0]
+    frames = [0]
+
+    def receive_frame(raw, displayed, metadata) -> None:
+        frames[0] += 1
+        if frames[0] == 1:
+            waveplate.position = 28.0
+            sample.position = 6.5
+            shutter.is_closed = True
+        if frames[0] == 4:
+            backend.request_live_stop()
+        clock[0] += 1.0
+
+    try:
+        with patch("gui.spectrometer_backend.time.monotonic", side_effect=lambda: clock[0]):
+            backend.run_live_view(
+                LiveViewRequest(integration_time_ms=2.0, averages=1),
+                publish_snapshot=snapshots.append,
+                publish_spectrum=receive_frame,
+                publish_log=logs.append,
+            )
+        changed = [s for s in snapshots if s.busy and s.shutter_closed is True]
+        assert len(changed) == 1  # Repeated identical readbacks emit no update.
+        values = {device.key: device.value for device in changed[0].devices}
+        assert values["waveplate"] == "28.0000 deg"
+        assert values["sample"] == "6.5000 deg"
+        assert values["shutter"] == "CLOSED"
+        assert frames[0] == 4
+        assert not backend.busy
+        assert calls_before == [device.calls for device in (waveplate, sample, shutter, probe)]
+        assert not any("CONNECTION LOST" in message for message in logs)
+
+        # Probe insertion is displayed but does not stop passive live acquisition.
+        frames[0] = 0
+
+        def insert_probe(raw, displayed, metadata) -> None:
+            frames[0] += 1
+            probe.position_mm = backend.probe_in_position_mm
+            if frames[0] == 3:
+                backend.request_live_stop()
+
+        backend.run_live_view(
+            LiveViewRequest(integration_time_ms=2.0, averages=1),
+            publish_snapshot=snapshots.append,
+            publish_spectrum=insert_probe,
+            publish_log=logs.append,
+        )
+        assert frames[0] == 3
+        assert snapshots[-1].probe_out is False
+        assert not backend.busy
+        assert backend.connected
+        assert calls_before == [device.calls for device in (waveplate, sample, shutter, probe)]
+    finally:
+        backend.safe_disconnect(lambda snapshot: None)
+
+
+def test_live_requires_only_spectrometer() -> None:
+    class BrokenShutter:
+        connected = True
+
+        @property
+        def is_closed(self):
+            raise RuntimeError("synthetic shutter communication failure")
+
+        def check_connection(self):
+            raise RuntimeError("synthetic shutter communication failure")
+
+        def disconnect(self):
+            self.connected = False
+
+    class BrokenProbe:
+        connected = True
+
+        @property
+        def position_mm(self):
+            raise RuntimeError("synthetic PI communication failure")
+
+        def check_connection(self):
+            raise RuntimeError("synthetic PI communication failure")
+
+        def disconnect(self):
+            self.connected = False
+
+    def unexpected_hardware(*args, **kwargs):
+        raise AssertionError("Live view must not connect other devices")
+
+    backend = SpectrometerCampaignBackend(
+        spectrometer_factory=FakeSpectrometer, stage_factory=unexpected_hardware,
+        shutter_factory=unexpected_hardware, pi_stage_factory=unexpected_hardware,
+        power_meter_factory=unexpected_hardware,
+    )
+    backend.connect_device("spectrometer", "FAKE-SR", lambda snapshot: None)
+    frames, snapshots = [], []
+
+    def receive(raw, displayed, metadata) -> None:
+        frames.append(raw)
+        if len(frames) == 3:
+            backend.request_live_stop()
+
+    try:
+        for probe in (None, BrokenProbe()):
+            backend._pi_stage = probe
+            backend._shutter = BrokenShutter() if probe else None
+            frames.clear()
+            backend.run_live_view(
+                LiveViewRequest(), publish_snapshot=snapshots.append,
+                publish_spectrum=receive, publish_log=lambda message: None,
+            )
+            assert len(frames) == 3
+        assert snapshots[-1].probe_out is None
+        assert not snapshots[-1].all_connected
+        assert backend.connected and not backend.busy
+        try:
+            backend._require_probe_out_for_acquisition()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Experiment acquisition lost its probe-out guard")
+        backend.disconnect_device("spectrometer", lambda snapshot: None)
+        try:
+            backend.run_live_view(
+                LiveViewRequest(), publish_snapshot=snapshots.append,
+                publish_spectrum=receive, publish_log=lambda message: None,
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Live acquisition started without a spectrometer")
+    finally:
+        backend.safe_disconnect(lambda snapshot: None)
+
+
+def test_configurable_power_limit_and_velocity() -> None:
+    class Meter(FakePowerMeter):
+        power_w = 0.05
+        range_name = "30.0mW"
+
+        def set_fixed_range(self, value):
+            self.range_name = value
+
+        def acquire_trace(self, duration_s, *, poll_interval_s):
+            trace = super().acquire_trace(duration_s, poll_interval_s=poll_interval_s)
+            sample = replace(trace.samples[0], raw_value=self.power_w, power_w=self.power_w)
+            return replace(trace, samples=(sample,), range_option=self.range_name)
+
+    backend = SpectrometerCampaignBackend(
+        spectrometer_factory=FakeSpectrometer, stage_factory=FakeStage,
+        shutter_factory=FakeShutter, pi_stage_factory=FakePIStage, power_meter_factory=Meter,
+    )
+    backend.connect_all(lambda snapshot: None)
+    settings = {
+        "rotation_readback_tolerance_deg": 0.05,
+        "probe_in_position_mm": backend.probe_in_position_mm,
+        "probe_out_position_mm": backend.probe_out_position_mm,
+        "power_measurement_duration_s": 0.01, "power_settle_time_s": 0.0,
+        "power_poll_interval_s": 0.1, "maximum_power_mw": 80.0, "pi_velocity_mm_s": 2.0,
+    }
+    backend.set_operator_settings(settings)
+    assert backend.maximum_power_mw == 80.0
+    assert backend._power_meter.range_name == "AUTO"
+    assert backend.power_range_name == "AUTO"
+    assert ("velocity", 2.0) in backend._pi_stage.calls
+    backend.set_operator_settings(dict(settings, pi_velocity_mm_s=500.0))
+    assert backend.pi_velocity_mm_s == 500.0
+    assert ("velocity", 500.0) in backend._pi_stage.calls
+    for invalid in (-1, 500.1, float("nan"), float("inf")):
+        calls_before = list(backend._pi_stage.calls)
+        try:
+            backend.set_operator_settings(dict(settings, pi_velocity_mm_s=invalid))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("PI velocity outside the manufacturer rating was accepted.")
+        assert backend._pi_stage.calls == calls_before
+        assert backend.pi_velocity_mm_s == 500.0
+    assert "move" not in backend._pi_stage.calls
+    backend.busy = True
+    try:
+        backend.set_operator_settings(settings)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Settings changed during an active operation.")
+    finally:
+        backend.busy = False
+    for invalid in (0, -1, float("nan"), float("inf"), 3000.1):
+        try:
+            backend.set_operator_settings(dict(settings, maximum_power_mw=invalid))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid power limit was accepted.")
+    assert backend.maximum_power_mw == 80.0
+    TargetPowerRequest(target_power_mw=50.0, waveplate_min_deg=0.0,
+                       waveplate_max_deg=10.0, maximum_power_mw=80.0)
+    try:
+        TargetPowerRequest(target_power_mw=81.0, waveplate_min_deg=0.0,
+                           waveplate_max_deg=10.0, maximum_power_mw=80.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Target above the configured limit was accepted.")
+    try:
+        with tempfile.TemporaryDirectory(prefix="gui_power_limit_") as temporary:
+            output = Path(temporary)
+            backend.power_trace_directory = output / "manual_traces"
+            assert backend.measure_power(lambda snapshot: None) == 50.0
+            request = ScanRequest(
+                sample_angles_deg=(0.0,), intensity_values=(0.0,),
+                intensity_mode="waveplate_angle_deg", acquire_background=False,
+                maximum_power_mw=80.0, output_directory=output, experiment_name="above_20",
+            )
+            backend.run_scan(request, publish_snapshot=lambda s: None,
+                             publish_measurement=lambda *args: None, publish_log=lambda m: None)
+            run = next(output.glob("above_20_*"))
+            dataset = load_experiment(run)
+            assert dataset.measurements[0].power_mw == 50.0
+            assert dataset.power_attempts[0].maximum_allowed_power_mw == 80.0
+            assert json.loads((run / "config.json").read_text())["maximum_allowed_power_mw"] == 80.0
+            backend._power_meter.power_w = 0.081
+            try:
+                backend.run_scan(replace(request, experiment_name="over_limit"),
+                                 publish_snapshot=lambda s: None,
+                                 publish_measurement=lambda *args: None, publish_log=lambda m: None)
+            except RuntimeError as error:
+                assert "80 mW" in str(error)
+            else:
+                raise AssertionError("Raw overshoot did not abort the scan.")
+            failed = load_experiment(next(output.glob("over_limit_*")))
+            assert not failed.measurements
+            assert failed.power_attempts[0].maximum_allowed_power_mw == 80.0
+            assert failed.power_attempts[0].status == "over_limit"
+    finally:
+        backend.safe_disconnect(lambda snapshot: None)
+
+
+def test_live_settings_and_model_capabilities() -> None:
+    harness = BackendHarness({"cseabreeze": ["FAKE-FX"]})
+    harness.model, harness.limits = "OceanFX", (10, 10_000_000)
+    backend = SpectrometerCampaignBackend(spectrometer_factory=lambda serial, time_ms: OceanSR(
+        serial=serial, integration_time_ms=time_ms, backend="cseabreeze", seabreeze_loader=harness.load,
+    ))
+    backend.set_spectrometer_backend("cseabreeze")
+    backend._background = object()  # A previous instrument's background must not survive reconnect.
+    backend.connect_device("spectrometer", "FAKE-FX", lambda snapshot: None)
+    assert backend._background is None
+    snapshot = backend.snapshot()
+    assert snapshot.spectrometer_model == "OceanFX"
+    assert snapshot.spectrometer_backend == "cseabreeze"
+    assert snapshot.spectrometer_integration_limits_ms == (0.01, 9999.999)
+    try:
+        backend.set_spectrometer_backend("pyseabreeze")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Driver changed while a spectrometer was connected")
+    frames, logs = [], []
+
+    def receive(raw, displayed, metadata):
+        frames.append(raw)
+        if len(frames) == 1:
+            backend.queue_live_settings(integration_time_ms=10_000, averages=1)
+        elif len(frames) == 2:
+            backend.queue_live_settings(integration_time_ms=20, averages=2)
+        else:
+            backend.request_live_stop()
+
+    try:
+        backend.run_live_view(LiveViewRequest(), publish_snapshot=lambda snapshot: None,
+                              publish_spectrum=receive, publish_log=logs.append)
+        assert [frame.integration_time_ms for frame in frames] == [10, 10, 20]
+        assert frames[-1].averages == 2
+        assert any("settings rejected" in message for message in logs)
+        assert backend.connected
+        try:
+            backend.run_live_view(LiveViewRequest(integration_time_ms=10_000),
+                                  publish_snapshot=lambda snapshot: None,
+                                  publish_spectrum=receive, publish_log=logs.append)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid startup exposure was accepted")
+        assert backend.connected and not backend.busy
+    finally:
+        backend.safe_disconnect(lambda snapshot: None)
+
+
 def main() -> None:
+    test_live_settings_and_model_capabilities()
+    test_live_requires_only_spectrometer()
+    test_configurable_power_limit_and_velocity()
+    test_manual_readback_idle_and_live()
     created: list[FakeSpectrometer] = []
 
     def factory(serial: str, integration_time_ms: float) -> FakeSpectrometer:

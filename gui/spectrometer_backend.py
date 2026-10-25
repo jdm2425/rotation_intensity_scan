@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from contextlib import nullcontext
 from datetime import datetime
 import json
 from pathlib import Path
@@ -15,10 +16,11 @@ from uuid import uuid4
 import numpy as np
 
 from acquisition.acquisition import Acquisition
+from acquisition.timing import ScanTimings
 from analysis.measurement import Measurement
 from data.data_writer import DataWriter
 from data.power_measurement import PowerMeasurementAttempt
-from experiments.power_targeting import TargetPowerController
+from experiments.power_targeting import PowerObservation, TargetPowerController
 from experiments.waveplate_calibration import (
     MalusLawCalibration,
     snapshot_calibration_for_experiment,
@@ -28,10 +30,21 @@ from gui.state import (
     DeviceSnapshot,
     GuiSnapshot,
     LiveViewRequest,
+    ScanPreview,
     TargetPowerRequest,
+    DEFAULT_MAXIMUM_POWER_MW,
+    validate_power_limit,
 )
 from hardware.config import POWER_METER, POWER_METER_STAGE, SAMPLE_STAGE, SHUTTER, SPECTROMETER, WAVEPLATE
 from hardware.devices.spectrometer.spectrum import Spectrum
+from hardware.devices.linear.pi_stage import stage_maximum_velocity_mm_s
+
+
+@dataclass
+class _ScanPowerPrediction:
+    observations: tuple[PowerObservation, ...] = ()
+    updated_at: float = 0.0
+    revision: int = -1
 
 
 class SpectrometerProtocol(Protocol):
@@ -46,6 +59,7 @@ class SpectrometerProtocol(Protocol):
     def disconnect(self) -> None: ...
 
     def set_integration_time(self, integration_time_ms: float) -> None: ...
+    def prepare_for_acquisition(self) -> None: ...
 
     def acquire(self, *, averages: int = 1) -> Spectrum: ...
     def check_connection(self) -> bool: ...
@@ -66,6 +80,7 @@ class ShutterProtocol(Protocol):
     serial: str
     connected: bool
     is_closed: bool
+    is_open: bool
     def connect(self) -> None: ...
     def disconnect(self) -> None: ...
     def close(self) -> None: ...
@@ -83,6 +98,7 @@ class PIStageProtocol(Protocol):
     def move_absolute_mm(self, target_position_mm: float): ...
     def halt(self) -> None: ...
     def refresh_snapshot(self): ...
+    def set_velocity_mm_s(self, velocity_mm_s: float) -> float: ...
     def reference_to_switch(self, **kwargs): ...
     def check_connection(self) -> bool: ...
 
@@ -93,6 +109,7 @@ class PowerMeterProtocol(Protocol):
     def disconnect(self) -> None: ...
     def acquire_trace(self, duration_s: float, *, poll_interval_s: float): ...
     def info(self) -> dict: ...
+    def set_fixed_range(self, returned_option_name: str): ...
     def check_connection(self) -> bool: ...
 
 
@@ -104,6 +121,7 @@ class SpectrometerCampaignBackend:
     """Own only real laboratory devices while Hardware mode is selected."""
 
     ROTATION_READBACK_TOLERANCE_DEG = 0.05
+    LIVE_STATUS_POLL_INTERVAL_S = 1.0
 
     DEVICE_NAMES = (
         ("waveplate", "Waveplate stage"),
@@ -153,6 +171,9 @@ class SpectrometerCampaignBackend:
         self.power_measurement_duration_s = 10.0
         self.power_settle_time_s = 3.0
         self.power_poll_interval_s = 0.1
+        self.maximum_power_mw = DEFAULT_MAXIMUM_POWER_MW
+        self.pi_velocity_mm_s = 0.0
+        self.spectrometer_backend_name = SPECTROMETER.backend
         self.probe_in_position_mm = float(POWER_METER_STAGE.in_position_mm)
         self.probe_out_position_mm = float(POWER_METER_STAGE.out_position_mm)
         self.probe_position_tolerance_mm = float(POWER_METER_STAGE.position_tolerance_mm)
@@ -164,9 +185,9 @@ class SpectrometerCampaignBackend:
         self._background_enabled = False
         self._motion_cancel = threading.Event()
         self._scan_pause = threading.Event()
+        self._prediction_revision = 0
 
-    @staticmethod
-    def _make_ocean_sr(serial: str, integration_time_ms: float):
+    def _make_ocean_sr(self, serial: str, integration_time_ms: float):
         # Importing this module initialises SeaBreeze, so keep it behind the
         # explicit operator connection action rather than GUI startup/mode change.
         from hardware.devices.spectrometer.ocean_sr import OceanSR
@@ -174,8 +195,15 @@ class SpectrometerCampaignBackend:
         return OceanSR(
             serial=serial,
             integration_time_ms=integration_time_ms,
-            backend=SPECTROMETER.backend,
+            backend=self.spectrometer_backend_name,
         )
+
+    def set_spectrometer_backend(self, backend: str) -> None:
+        if backend not in {"pyseabreeze", "cseabreeze", "auto"}:
+            raise ValueError("Choose pyseabreeze, cseabreeze, or auto.")
+        if self.busy or self.connected:
+            raise RuntimeError("Stop and disconnect the spectrometer before changing its driver.")
+        self.spectrometer_backend_name = backend
 
     @staticmethod
     def _make_rotation_stage(serial: str, name: str, maximum_velocity: float | None):
@@ -197,14 +225,13 @@ class SpectrometerCampaignBackend:
             replace(POWER_METER_STAGE, serial=str(serial))
         )
 
-    @staticmethod
-    def _make_power_meter(serial: str):
+    def _make_power_meter(self, serial: str):
         from hardware.devices.power_meter import OphirJunoPowerMeter
         return OphirJunoPowerMeter(
             controller_serial=str(serial),
             sensor_serial=POWER_METER.sensor_serial,
             wavelength_name=">800",
-            fixed_range_name="30.0mW",
+            fixed_range_name=self.power_range_name,
             name=POWER_METER.name,
         )
 
@@ -212,10 +239,19 @@ class SpectrometerCampaignBackend:
     def serial(self) -> str:
         return self.serials["spectrometer"]
 
+    @property
+    def power_range_name(self) -> str:
+        return "AUTO" if self.maximum_power_mw > 30.0 else "30.0mW"
+
     def set_operator_settings(self, settings: dict[str, float]) -> None:
-        self.rotation_readback_tolerance_deg = self._validate_rotation_tolerance(
-            settings["rotation_readback_tolerance_deg"]
-        )
+        if self.busy:
+            raise RuntimeError("Stop the active operation before applying settings.")
+        maximum = validate_power_limit(settings.get("maximum_power_mw", DEFAULT_MAXIMUM_POWER_MW))
+        velocity = float(settings.get("pi_velocity_mm_s", 0.0))
+        velocity_ceiling = stage_maximum_velocity_mm_s(POWER_METER_STAGE.stage_model)
+        if not np.isfinite(velocity) or not 0 <= velocity <= velocity_ceiling:
+            raise ValueError(f"PI velocity must be between 0 and {velocity_ceiling:g} mm/s.")
+        tolerance = self._validate_rotation_tolerance(settings["rotation_readback_tolerance_deg"])
         in_position = float(settings["probe_in_position_mm"])
         out_position = float(settings["probe_out_position_mm"])
         lower = float(POWER_METER_STAGE.application_min_mm)
@@ -224,25 +260,66 @@ class SpectrometerCampaignBackend:
             raise ValueError(f"Probe positions must be within [{lower}, {upper}] mm.")
         if np.isclose(in_position, out_position, rtol=0.0, atol=self.probe_position_tolerance_mm):
             raise ValueError("Probe insertion and retraction positions must be distinct.")
+        duration = float(settings["power_measurement_duration_s"])
+        settling = float(settings["power_settle_time_s"])
+        poll = float(settings["power_poll_interval_s"])
+        if not all(np.isfinite(value) for value in (duration, settling, poll)):
+            raise ValueError("Power timing settings must be finite.")
+        if duration <= 0 or settling < 0 or poll <= 0:
+            raise ValueError("Power duration/poll interval must be positive and settling non-negative.")
+        new_range = "AUTO" if maximum > 30.0 else "30.0mW"
+        if self._power_meter and self._power_meter.connected and new_range != self.power_range_name:
+            self._power_meter.set_fixed_range(new_range)
+        if self._pi_stage and self._pi_stage.connected and velocity > 0:
+            self._pi_stage.set_velocity_mm_s(velocity)
+        self.rotation_readback_tolerance_deg = tolerance
         self.probe_in_position_mm = in_position
         self.probe_out_position_mm = out_position
-        self.power_measurement_duration_s = float(settings["power_measurement_duration_s"])
-        self.power_settle_time_s = float(settings["power_settle_time_s"])
-        self.power_poll_interval_s = float(settings["power_poll_interval_s"])
-        if self.power_measurement_duration_s <= 0 or self.power_settle_time_s < 0:
-            raise ValueError("Power duration must be positive and settling non-negative.")
-        if self.power_poll_interval_s <= 0:
-            raise ValueError("Power polling interval must be positive.")
+        self.power_measurement_duration_s = duration
+        self.power_settle_time_s = settling
+        self.power_poll_interval_s = poll
+        self.maximum_power_mw = maximum
+        self.pi_velocity_mm_s = velocity
 
     @property
     def connected(self) -> bool:
         return bool(self._spectrometer and self._spectrometer.connected)
 
     def snapshot(self) -> GuiSnapshot:
+        try:
+            shutter_closed = (
+                self._shutter_closed() if self._device_connected("shutter") else None
+            )
+        except Exception:
+            shutter_closed = None
+        # Readbacks are informational. A failed stage query must not prevent
+        # spectrometer-only live view or hide the rest of the device status.
+        try:
+            probe_out = self._probe_out_state()
+        except Exception:
+            probe_out = None
         devices = []
         for key, name in self.DEVICE_NAMES:
             available = key in self.serials
             connected = self._device_connected(key)
+            try:
+                value = (
+                    f"{self._current_integration_time():g} ms"
+                    if key == "spectrometer" and connected
+                    else f"{self._stages[key].position:.4f} deg"
+                    if key in self._stages and connected
+                    else f"{self._pi_stage.position_mm:.4f} mm"
+                    if key == "power_meter_stage" and connected
+                    else f"{self._beam_power_mw:.6g} mW"
+                    if key == "power_meter" and connected and self._beam_power_mw is not None
+                    else "CLOSED"
+                    if key == "shutter" and shutter_closed is True
+                    else "OPEN"
+                    if key == "shutter" and shutter_closed is False
+                    else "--"
+                )
+            except Exception:
+                value = "--"
             devices.append(
                 DeviceSnapshot(
                     key=key,
@@ -253,21 +330,9 @@ class SpectrometerCampaignBackend:
                         else ConnectionState.DISCONNECTED
                     ),
                     identity=self.serials[key] if available else "Not enabled",
-                    value=(
-                        f"{self._current_integration_time():g} ms"
-                        if key == "spectrometer" and connected
-                        else f"{self._stages[key].position:.4f} deg"
-                        if key in self._stages and connected
-                        else f"{self._pi_stage.position_mm:.4f} mm"
-                        if key == "power_meter_stage" and connected
-                        else f"{self._beam_power_mw:.6g} mW"
-                        if key == "power_meter" and connected and self._beam_power_mw is not None
-                        else "CLOSED"
-                        if key == "shutter" and connected and self._shutter_closed()
-                        else "--"
-                    ),
+                    value=value,
                     detail=(
-                        f"Enabled; sensor {POWER_METER.sensor_serial}; >800; 30.0mW"
+                        f"Enabled; sensor {POWER_METER.sensor_serial}; >800; {self.power_range_name}"
                         if key == "power_meter" and available
                         else "Enabled hardware milestone"
                         if available
@@ -279,11 +344,14 @@ class SpectrometerCampaignBackend:
             )
         return GuiSnapshot(
             devices=tuple(devices),
-            shutter_closed=self._shutter_closed() if self._device_connected("shutter") else None,
-            probe_out=self._probe_out_state(),
+            shutter_closed=shutter_closed,
+            probe_out=probe_out,
             beam_power_mw=self._beam_power_mw,
             busy=self.busy,
             simulation=False,
+            spectrometer_model=str(getattr(self._spectrometer, "model", "Ocean spectrometer")),
+            spectrometer_integration_limits_ms=getattr(self._spectrometer, "integration_time_limits_ms", None),
+            spectrometer_backend=str(getattr(self._spectrometer, "active_backend", self.spectrometer_backend_name)),
         )
 
     def poll_idle_health(self) -> tuple[GuiSnapshot, tuple[str, ...]]:
@@ -291,15 +359,22 @@ class SpectrometerCampaignBackend:
 
         if self.busy:
             return self.snapshot(), ()
-        losses = []
-        for key in (
+        return self._poll_device_health((
             "shutter",
             "power_meter_stage",
             "waveplate",
             "sample",
             "power_meter",
             "spectrometer",
-        ):
+        ))
+
+    def _poll_device_health(
+        self, keys: tuple[str, ...],
+    ) -> tuple[GuiSnapshot, tuple[str, ...]]:
+        """Read connected devices on their owner thread, without motion or reconnects."""
+
+        losses = []
+        for key in keys:
             device = self._device_handle(key)
             if device is None:
                 continue
@@ -430,6 +505,8 @@ class SpectrometerCampaignBackend:
             device = self._stage_factory(serial, config.name, config.maximum_velocity_deg_s)
         try:
             device.connect()
+            if key == "power_meter" and self.maximum_power_mw > 30.0:
+                device.set_fixed_range(self.power_range_name)
             if key == "shutter":
                 device.close()
                 if not device.is_closed:
@@ -444,6 +521,8 @@ class SpectrometerCampaignBackend:
                         "reference-switch move is required."
                     )
                 device.prepare_for_closed_loop()
+                if self.pi_velocity_mm_s > 0:
+                    device.set_velocity_mm_s(self.pi_velocity_mm_s)
         except Exception:
             if key == "power_meter_stage" and self._pi_stage is device:
                 raise
@@ -454,6 +533,9 @@ class SpectrometerCampaignBackend:
             raise
         if key == "spectrometer":
             self._spectrometer = device
+            # Background and saved-display state belong to one instrument session.
+            self._background = self._raw_spectrum = self._display_spectrum = None
+            self._background_enabled = False
         elif key == "shutter":
             self._shutter = device
         elif key == "power_meter_stage":
@@ -565,6 +647,8 @@ class SpectrometerCampaignBackend:
             cancel_requested=self._motion_cancel.is_set
         )
         self._pi_stage.prepare_for_closed_loop()
+        if self.pi_velocity_mm_s > 0:
+            self._pi_stage.set_velocity_mm_s(self.pi_velocity_mm_s)
         publish(self.snapshot())
 
     def set_probe(self, *, out: bool, publish) -> None:
@@ -594,6 +678,8 @@ class SpectrometerCampaignBackend:
             raise TypeError(
                 "Hardware target power requires reviewed branch and feedback settings."
             )
+        if request.maximum_power_mw != self.maximum_power_mw:
+            raise ValueError("Power limit changed; apply Settings and rebuild the target-power request.")
         required = ("shutter", "power_meter_stage", "power_meter", "waveplate")
         missing = [key for key in required if not self._device_connected(key)]
         if missing:
@@ -627,6 +713,8 @@ class SpectrometerCampaignBackend:
                 writer.save_metadata(
                     config={
                         "operation": "manual_target_power",
+                        "maximum_allowed_power_mw": self.maximum_power_mw,
+                        "pi_velocity_mm_s": self.pi_velocity_mm_s,
                         "target_power_mw": request.target_power_mw,
                         "waveplate_min_deg": request.waveplate_min_deg,
                         "waveplate_max_deg": request.waveplate_max_deg,
@@ -732,9 +820,9 @@ class SpectrometerCampaignBackend:
                     f"Ophir trace contains {len(unsafe_samples)} unsafe/invalid sample(s); "
                     "no mean power was accepted. Raw trace was saved."
                 )
-            if positive_mw and max(positive_mw) > 20.0:
+            if positive_mw and max(positive_mw) > self.maximum_power_mw:
                 raise RuntimeError(
-                    f"Ophir raw sample {max(positive_mw):.6g} mW exceeds the 20 mW "
+                    f"Ophir raw sample {max(positive_mw):.6g} mW exceeds the {self.maximum_power_mw:g} mW "
                     "campaign ceiling. Raw trace was saved."
                 )
             mean = statistics.arithmetic_mean_power_mw
@@ -754,8 +842,12 @@ class SpectrometerCampaignBackend:
         publish_measurement,
         publish_log,
         publish_run_directory=None,
+        publish_preview=None,
     ) -> bool:
         """Run one guarded, angle-controlled scan using the connected devices."""
+
+        if request.maximum_power_mw != self.maximum_power_mw:
+            raise ValueError("Power limit changed; apply Settings and rebuild the scan request.")
 
         missing = [key for key, _ in self.DEVICE_NAMES if not self._device_connected(key)]
         if missing:
@@ -781,6 +873,8 @@ class SpectrometerCampaignBackend:
             before_open=self._require_probe_out_for_acquisition,
         )
         scan_failed = False
+        timings = None
+        prediction_cache = _ScanPowerPrediction() if request.reuse_power_feedback else None
         try:
             self._require_scan_connections("before scan configuration")
             spectrometer.set_integration_time(float(request.integration_time_ms))
@@ -788,6 +882,8 @@ class SpectrometerCampaignBackend:
                 output_directory=request.output_directory,
                 experiment_name=request.experiment_name,
             ) as writer:
+                timings = ScanTimings(writer.experiment_directory / "timings.jsonl")
+                acquisition.timings = timings
                 if publish_run_directory is not None:
                     publish_run_directory(str(writer.experiment_directory.resolve()))
                 calibration_snapshot = snapshot_calibration_for_experiment(
@@ -811,11 +907,14 @@ class SpectrometerCampaignBackend:
                         "spectra_per_point": request.spectra_per_point,
                         "integration_time_ms": request.integration_time_ms,
                         "averages": request.averages,
+                        "reuse_power_feedback": request.reuse_power_feedback,
+                        "power_prediction_max_age_s": 600.0,
                         "acquire_background": request.acquire_background,
                         "power_measurement_duration_s": self.power_measurement_duration_s,
                         "power_settle_time_s": self.power_settle_time_s,
                         "power_poll_interval_s": self.power_poll_interval_s,
-                        "maximum_allowed_power_mw": 20.0,
+                        "maximum_allowed_power_mw": self.maximum_power_mw,
+                        "pi_velocity_mm_s": self.pi_velocity_mm_s,
                         "waveplate_min_deg": request.waveplate_min_deg,
                         "waveplate_max_deg": request.waveplate_max_deg,
                         "monotonic_direction": request.monotonic_direction,
@@ -854,9 +953,16 @@ class SpectrometerCampaignBackend:
                     },
                 )
                 publish_log(f"Saving hardware scan to {writer.experiment_directory}")
+                publish_log(
+                    f"Exposure budget: {request.integration_time_ms / 1000:g} s x "
+                    f"{request.averages} exposures per saved spectrum; "
+                    f"{request.spectra_per_point} spectra per point. "
+                    "Exposure previews do not add measurements."
+                )
                 if request.acquire_background:
                     self._require_scan_connections("before the pre-scan background")
-                    background = acquisition.acquire_dark(averages=request.averages)
+                    with timings.measure("background_acquire"):
+                        background = acquisition.acquire_dark(averages=request.averages)
                     self._validate_spectrum(background)
                     writer.save_background(
                         background,
@@ -874,13 +980,16 @@ class SpectrometerCampaignBackend:
                     target_power_mw = None
                     if request.intensity_mode == "target_power_mw":
                         target_power_mw = float(intensity_value)
-                        waveplate_angle, attempt, trace = self._target_power_block(
-                            request=run_request,
-                            target_power_mw=target_power_mw,
-                            writer=writer,
-                            publish_snapshot=publish_snapshot,
-                            publish_log=publish_log,
-                        )
+                        with timings.measure("power_target", target_power_mw=target_power_mw):
+                            waveplate_angle, attempt, trace = self._target_power_block(
+                                request=run_request,
+                                target_power_mw=target_power_mw,
+                                writer=writer,
+                                publish_snapshot=publish_snapshot,
+                                publish_log=publish_log,
+                                prediction_cache=prediction_cache,
+                                timings=timings,
+                            )
                     else:
                         waveplate_angle = float(intensity_value)
                         self.move_stage("waveplate", waveplate_angle, publish_snapshot)
@@ -902,18 +1011,35 @@ class SpectrometerCampaignBackend:
                             f"Moving {request.rotation_target_name} mount to "
                             f"{sample_angle:g} deg on the second PRM1-Z8."
                         )
-                        self.move_stage("sample", sample_angle, publish_snapshot)
+                        with timings.measure("sample_move", sample_angle_deg=sample_angle):
+                            self.move_stage("sample", sample_angle, publish_snapshot)
                         for replicate_index in range(1, request.spectra_per_point + 1):
-                            self._require_scan_connections("before spectrum acquisition")
-                            self.close_shutter(lambda snapshot: None)
-                            self._wait_for_scan_resume(publish_log)
+                            with timings.measure("pre_acquisition_checks"):
+                                self._require_scan_connections("before spectrum acquisition")
+                                self.close_shutter(lambda snapshot: None)
+                            with timings.measure("pause_wait"):
+                                self._wait_for_scan_resume(publish_log)
                             if self._motion_cancel.is_set():
                                 publish_log(
                                     "Cancellation accepted before the next spectrum; "
                                     "completed measurements remain saved."
                                 )
                                 return False
-                            spectrum = acquisition.acquire(averages=request.averages)
+                            def preview(partial: Spectrum, count: int, total: int) -> None:
+                                if publish_preview is not None:
+                                    publish_preview(ScanPreview(
+                                        spectrum=partial, series_value=float(intensity_value),
+                                        sample_angle_deg=float(sample_angle),
+                                        replicate_index=replicate_index,
+                                        averages_completed=count, averages_total=total,
+                                        completed_spectra=completed, total_spectra=request.total_spectra,
+                                    ))
+
+                            with timings.measure("spectrum_acquisition", replicate=replicate_index):
+                                spectrum = acquisition.acquire(
+                                    averages=request.averages,
+                                    on_progress=preview if publish_preview is not None else None,
+                                )
                             self._validate_spectrum(spectrum)
                             measurement = Measurement(
                                 timestamp=time.time(),
@@ -948,16 +1074,24 @@ class SpectrometerCampaignBackend:
                                 },
                             )
                             measurement.compute_statistics()
-                            writer.save_result(measurement)
+                            with timings.measure("save_measurement", replicate=replicate_index):
+                                writer.save_result(measurement)
                             completed += 1
-                            publish_measurement(measurement, completed, request.total_spectra)
-                            publish_snapshot(self.snapshot())
+                            with timings.measure("publish_result_and_snapshot"):
+                                publish_measurement(measurement, completed, request.total_spectra)
+                                publish_snapshot(self.snapshot())
+                publish_log(
+                    "Timing diagnostics saved to timings.jsonl (nested phases overlap)."
+                    if timings.enabled else "Timing diagnostics unavailable; see application log."
+                )
             publish_log("Hardware scan completed successfully.")
             return True
         except Exception:
             scan_failed = True
             raise
         finally:
+            if timings is not None:
+                timings.close()
             cleanup_warnings = []
             if self._shutter and self._shutter.connected:
                 try:
@@ -1015,7 +1149,7 @@ class SpectrometerCampaignBackend:
                 status="failed",
                 fundamental_wavelength_nm=2000.0,
                 error=str(error),
-                maximum_allowed_power_mw=20.0,
+                maximum_allowed_power_mw=self.maximum_power_mw,
                 metadata={"source": "campaign_gui"},
             )
             writer.save_power_attempt(failed)
@@ -1040,6 +1174,8 @@ class SpectrometerCampaignBackend:
         writer,
         publish_snapshot,
         publish_log,
+        prediction_cache: _ScanPowerPrediction | None = None,
+        timings: ScanTimings | None = None,
     ):
         from hardware.power_probe import RetractablePowerProbe
 
@@ -1055,6 +1191,13 @@ class SpectrometerCampaignBackend:
             position_tolerance_mm=self.probe_position_tolerance_mm,
         )
         final: dict[str, object] = {}
+        revision = self._prediction_revision
+        observations = ()
+        if (prediction_cache is not None and prediction_cache.revision == revision
+                and time.monotonic() - prediction_cache.updated_at <= 600.0):
+            observations = prediction_cache.observations
+        if observations:
+            publish_log("Trying previous feedback to predict the next angle; power will be measured afresh.")
         calibration = (
             None
             if request.power_calibration_path is None
@@ -1066,12 +1209,14 @@ class SpectrometerCampaignBackend:
                     raise RuntimeError("Target-power scan cancelled during feedback.")
                 session.prepare_for_motion()
                 self._wait_for_scan_resume(publish_log)
-                self.move_stage("waveplate", angle, publish_snapshot)
-                attempt, trace = self._persist_scan_power_attempt(
-                    waveplate_angle=angle,
-                    writer=writer,
-                    trace_source=session,
-                )
+                with timings.measure("waveplate_move", angle_deg=angle) if timings else nullcontext():
+                    self.move_stage("waveplate", angle, publish_snapshot)
+                with timings.measure("power_trace_and_save", angle_deg=angle,
+                                     settle_s=self.power_settle_time_s,
+                                     sampling_s=self.power_measurement_duration_s) if timings else nullcontext():
+                    attempt, trace = self._persist_scan_power_attempt(
+                        waveplate_angle=angle, writer=writer, trace_source=session,
+                    )
                 final["attempt"] = attempt
                 final["trace"] = trace
                 mean = trace.statistics.arithmetic_mean_power_mw
@@ -1088,13 +1233,28 @@ class SpectrometerCampaignBackend:
                 maximum_iterations=request.target_maximum_iterations,
                 minimum_angle_step_deg=request.target_minimum_angle_step_deg,
                 calibration=calibration,
+                prediction_observations=observations,
+                prediction_valid=lambda: self._prediction_revision == revision,
             )
             result = controller.set_target(target_power_mw)
+        if prediction_cache is not None:
+            if self._prediction_revision == revision:
+                # Rebracketing discards the old model. Successful prediction
+                # carries it forward together with this session's fresh data.
+                points = {p.waveplate_angle_deg: p for p in observations} if (
+                    controller.prediction_measurement_count == result.measurement_count
+                ) else {}
+                points.update({p.waveplate_angle_deg: p for p in result.observations})
+                prediction_cache.observations = tuple(points[a] for a in sorted(points))
+                prediction_cache.updated_at = time.monotonic()
+                prediction_cache.revision = revision
+            else:
+                prediction_cache.observations = ()
         if self._probe_out_state() is not True:
             raise RuntimeError("Target feedback ended without verified probe retraction.")
         publish_log(
             f"Target {target_power_mw:g} mW reached at {result.waveplate_angle_deg:g} "
-            f"deg: {result.achieved_power_mw:.6g} mW."
+            f"deg: {result.achieved_power_mw:.6g} mW ({result.measurement_count} fresh traces)."
         )
         return float(result.waveplate_angle_deg), final["attempt"], final["trace"]
 
@@ -1140,8 +1300,8 @@ class SpectrometerCampaignBackend:
         if invalid_count:
             error = f"Trace contains {invalid_count} unsafe/invalid sample(s)."
             status = "unsafe_meter_status"
-        elif positive_mw and max(positive_mw) > 20.0:
-            error = f"Raw sample {max(positive_mw):.6g} mW exceeds 20 mW ceiling."
+        elif positive_mw and max(positive_mw) > self.maximum_power_mw:
+            error = f"Raw sample {max(positive_mw):.6g} mW exceeds {self.maximum_power_mw:g} mW ceiling."
             status = "over_limit"
         elif trace.statistics.arithmetic_mean_power_mw is None:
             error = "Trace contains no valid positive power samples."
@@ -1155,7 +1315,7 @@ class SpectrometerCampaignBackend:
             fundamental_wavelength_nm=2000.0,
             trace_id=trace.trace_id,
             error=error,
-            maximum_allowed_power_mw=20.0,
+            maximum_allowed_power_mw=self.maximum_power_mw,
             metadata={"source": "campaign_gui"},
         )
         return attempt, trace
@@ -1172,6 +1332,7 @@ class SpectrometerCampaignBackend:
 
     def request_pause(self, paused: bool) -> None:
         if paused:
+            self._prediction_revision += 1
             self._scan_pause.set()
         else:
             self._scan_pause.clear()
@@ -1219,6 +1380,14 @@ class SpectrometerCampaignBackend:
             "calibration_%Y%m%d_%H%M%S"
         )
         run_directory.mkdir(parents=True, exist_ok=False)
+        with (run_directory / "calibration_config.json").open("w", encoding="utf-8") as file:
+            json.dump({
+                "maximum_allowed_power_mw": self.maximum_power_mw,
+                "pi_velocity_mm_s": self.pi_velocity_mm_s,
+                "angles_deg": list(request.angles_deg),
+                "probe_in_position_mm": self.probe_in_position_mm,
+                "probe_out_position_mm": self.probe_out_position_mm,
+            }, file, indent=2)
         trace_directory = run_directory / "power_measurements"
         points = []
         self.busy = True
@@ -1253,7 +1422,7 @@ class SpectrometerCampaignBackend:
                     invalid = sum(not sample.valid_for_statistics for sample in trace.samples)
                     positive = [sample.power_mw for sample in trace.samples if sample.power_mw]
                     mean = trace.statistics.arithmetic_mean_power_mw
-                    if invalid or mean is None or (positive and max(positive) > 20.0):
+                    if invalid or mean is None or (positive and max(positive) > self.maximum_power_mw):
                         raise RuntimeError(
                             f"Unsafe power trace at {angle:g} deg; raw trace was saved."
                         )
@@ -1283,6 +1452,8 @@ class SpectrometerCampaignBackend:
                 "branch_max_deg": branch.stop_deg,
                 "direction": branch.direction,
                 "point_count": len(points),
+                "maximum_allowed_power_mw": self.maximum_power_mw,
+                "pi_velocity_mm_s": self.pi_velocity_mm_s,
             }
             with (run_directory / "gui_calibration_summary.json").open(
                 "w", encoding="utf-8"
@@ -1336,11 +1507,6 @@ class SpectrometerCampaignBackend:
         publish_log,
     ) -> None:
         spectrometer = self._require_spectrometer()
-        if self._probe_out_state() is not True:
-            raise RuntimeError(
-                "Live spectrum acquisition refused: power probe is not "
-                "live-verified at the configured retraction position."
-            )
         if self.busy:
             raise RuntimeError("Another spectrometer operation is active.")
         self.busy = True
@@ -1349,10 +1515,19 @@ class SpectrometerCampaignBackend:
         integration_time_ms = float(request.integration_time_ms)
         averages = int(request.averages)
         frame = 0
-        publish_snapshot(self.snapshot())
+        last_snapshot = self.snapshot()
+        publish_snapshot(last_snapshot)
+        next_status_poll = time.monotonic()
         publish_log(f"Ocean SR live view started ({self.serial}).")
         try:
-            spectrometer.set_integration_time(integration_time_ms)
+            try:
+                spectrometer.prepare_for_acquisition()
+                spectrometer.set_integration_time(integration_time_ms)
+            except ValueError:
+                raise  # Invalid operator settings do not imply a lost USB handle.
+            except Exception:
+                self._disconnect_spectrometer()
+                raise
             while not self._live_stop.is_set():
                 integration_time_ms, averages = self._process_commands(
                     spectrometer=spectrometer,
@@ -1360,8 +1535,34 @@ class SpectrometerCampaignBackend:
                     averages=averages,
                     publish_log=publish_log,
                 )
-                raw = spectrometer.acquire(averages=averages)
-                self._validate_spectrum(raw)
+                # This loop occupies the worker event loop, so its idle QTimer
+                # cannot run. Read manual hardware changes between frames on
+                # the same owner thread, without extra USB discovery/streaming.
+                if time.monotonic() >= next_status_poll:
+                    snapshot, losses = self._poll_device_health((
+                        "shutter", "power_meter_stage", "waveplate", "sample",
+                    ))
+                    for loss in losses:
+                        publish_log(
+                            f"HARDWARE CONNECTION LOST: {loss}. "
+                            "No motion command was issued; verify the apparatus safely."
+                        )
+                    if snapshot != last_snapshot:
+                        publish_snapshot(snapshot)
+                        last_snapshot = snapshot
+                    next_status_poll = time.monotonic() + self.LIVE_STATUS_POLL_INTERVAL_S
+                try:
+                    interruptible = getattr(spectrometer, "acquire_interruptible", None)
+                    raw = (
+                        interruptible(averages=averages, stop_requested=self._live_stop.is_set)
+                        if callable(interruptible) else spectrometer.acquire(averages=averages)
+                    )
+                    if raw is None and self._live_stop.is_set():
+                        break
+                    self._validate_spectrum(raw)
+                except Exception:
+                    self._disconnect_spectrometer()
+                    raise
                 self._raw_spectrum = raw
                 displayed = self._apply_background(raw)
                 self._display_spectrum = displayed
@@ -1378,11 +1579,6 @@ class SpectrometerCampaignBackend:
                 frame += 1
                 # acquire() blocks until the detector frame is available. Do
                 # not add a second GUI delay: publish every frame immediately.
-        except Exception:
-            # Treat acquisition/configuration failure as connection loss. Close
-            # the handle before reporting the final disconnected snapshot.
-            self._disconnect_spectrometer()
-            raise
         finally:
             self.busy = False
             publish_snapshot(self.snapshot())
@@ -1406,7 +1602,14 @@ class SpectrometerCampaignBackend:
                 if candidate_time <= 0 or candidate_averages < 1:
                     publish_log("Ignored invalid live acquisition settings.")
                 else:
-                    spectrometer.set_integration_time(candidate_time)
+                    try:
+                        spectrometer.set_integration_time(candidate_time)
+                    except ValueError as error:
+                        publish_log(f"Live settings rejected; previous settings retained: {error}")
+                        continue
+                    except Exception:
+                        self._disconnect_spectrometer()
+                        raise
                     integration_time_ms = candidate_time
                     averages = candidate_averages
                     publish_log(
@@ -1469,6 +1672,11 @@ class SpectrometerCampaignBackend:
             / background.integration_time_ms
         )
         return corrected
+
+    def save_live_snapshot(self, output_directory: Path, publish_log) -> None:
+        if self.busy:
+            raise RuntimeError("Pause acquisition before saving through the idle worker.")
+        self._save_displayed_spectrum(output_directory, publish_log)
 
     def _save_displayed_spectrum(self, output_directory: Path, publish_log) -> None:
         spectrum = self._display_spectrum
@@ -1568,8 +1776,14 @@ class SpectrometerCampaignBackend:
                 f"({phase}): {', '.join(missing)}. Completed measurements remain saved."
             )
 
-    def _shutter_closed(self) -> bool:
-        return bool(self._shutter and self._shutter.connected and self._shutter.is_closed)
+    def _shutter_closed(self) -> bool | None:
+        if not self._shutter or not self._shutter.connected:
+            return None
+        if self._shutter.is_closed:
+            return True
+        if self._shutter.is_open:
+            return False
+        return None
 
     def _probe_out_state(self) -> bool | None:
         if not self._pi_stage or not self._pi_stage.connected:
@@ -1602,6 +1816,7 @@ class SpectrometerCampaignBackend:
             sensor_serial=np.asarray(trace.sensor_serial or "", dtype=str),
             wavelength_option=np.asarray(trace.wavelength_option or "", dtype=str),
             range_option=np.asarray(trace.range_option or "", dtype=str),
+            maximum_allowed_power_mw=np.asarray(self.maximum_power_mw, dtype=float),
         )
         return path
 

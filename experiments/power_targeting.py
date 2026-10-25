@@ -76,6 +76,8 @@ class TargetPowerController:
         maximum_iterations: int,
         minimum_angle_step_deg: float = 0.01,
         calibration: MalusLawCalibration | None = None,
+        prediction_observations: tuple[PowerObservation, ...] = (),
+        prediction_valid: Callable[[], bool] | None = None,
     ) -> None:
         self._measure_callback = measure_power_at_angle
         self.waveplate_min_deg = self._finite(waveplate_min_deg, "waveplate_min_deg")
@@ -105,6 +107,11 @@ class TargetPowerController:
         if self.minimum_angle_step_deg <= 0:
             raise ValueError("minimum_angle_step_deg must be positive.")
         self.calibration = calibration
+        # Historical measurements propose angles only. They never enter the
+        # current result's observations or replace a fresh power measurement.
+        self._prediction_observations = prediction_observations
+        self._prediction_valid = prediction_valid or (lambda: True)
+        self.prediction_measurement_count = 0
         if calibration is not None:
             if (
                 not math.isclose(
@@ -149,13 +156,17 @@ class TargetPowerController:
         if target <= 0:
             raise ValueError("target_power_mw must be positive.")
 
-        # Power can drift between requested target blocks.  Start every target
-        # with a fresh bracket rather than trusting observations from an older
-        # probe insertion.  All observations below therefore belong to the
-        # current persistent measurement session.
+        # Every accepted result must use measurements from this session.
         self._observations = {}
         self._last_measured_angle = None
+        self.prediction_measurement_count = 0
         measurement_count_before = self._measurement_count
+
+        predicted = self._try_prediction(target)
+        if predicted is not None:
+            return self._result(
+                target, predicted, self._observations[predicted], measurement_count_before,
+            )
 
         low_angle = self.waveplate_min_deg
         high_angle = self.waveplate_max_deg
@@ -265,6 +276,57 @@ class TargetPowerController:
             f"within {self.maximum_iterations} feedback iterations. Best "
             f"verified point was {best_power:.6g} mW at {best_angle:.6g} deg."
         )
+
+    def _try_prediction(self, target: float) -> float | None:
+        """Try at most two locally predicted angles, then use a fresh bracket.
+
+        Measurement failures propagate immediately: fallback is for a poor
+        prediction, never for an unsafe sample or a failed hardware operation.
+        """
+        points: dict[float, float] = {}
+        for observation in self._prediction_observations:
+            angle, power = observation.waveplate_angle_deg, observation.power_mw
+            if not (
+                math.isfinite(angle) and math.isfinite(power) and power > 0
+                and self.waveplate_min_deg <= angle <= self.waveplate_max_deg
+            ):
+                return None
+            points[angle] = power
+        if len(points) < 2:
+            return None
+        direction = 1 if self.monotonic_direction == "increasing" else -1
+        measured_angles: set[float] = set()
+        for _ in range(min(2, self.maximum_iterations)):
+            if not self._prediction_valid():
+                return None
+            ordered = sorted(points.items())
+            if any(direction * (b[1] - a[1]) <= 0 for a, b in zip(ordered, ordered[1:])):
+                return None
+            bracket = next(
+                ((a, b) for a, b in zip(ordered, ordered[1:])
+                 if min(a[1], b[1]) <= target <= max(a[1], b[1])),
+                None,
+            )
+            if bracket is None:
+                return None  # Never extrapolate a historical power curve.
+            (low_angle, low_power), (high_angle, high_power) = bracket
+            candidate = self._interpolated_candidate(
+                target, low_angle, low_power, high_angle, high_power,
+            )
+            if candidate in measured_angles:
+                return None
+            measured_angles.add(candidate)
+            achieved = self._measure(candidate)
+            self.prediction_measurement_count += 1
+            if not self._prediction_valid():
+                return None
+            error = abs(achieved - target)
+            if error <= self.tolerance_mw:
+                return candidate
+            if error > 3 * self.tolerance_mw:
+                return None  # Significant drift/model disagreement: rebracket.
+            points[candidate] = achieved
+        return None
 
     def _power_at(self, angle: float) -> float:
         angle = float(angle)

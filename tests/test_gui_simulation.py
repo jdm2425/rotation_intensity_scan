@@ -52,6 +52,19 @@ def main() -> None:
         )
         assert snapshots[-1].any_connected
         assert not snapshots[-1].all_connected
+        standalone_frames = []
+
+        def receive_standalone(raw, displayed, metadata) -> None:
+            standalone_frames.append(raw)
+            if len(standalone_frames) == 2:
+                backend.request_live_stop()
+
+        backend.run_live_view(
+            LiveViewRequest(), publish_snapshot=snapshots.append,
+            publish_spectrum=receive_standalone, publish_log=logs.append,
+        )
+        assert len(standalone_frames) == 2
+        assert not snapshots[-1].all_connected and not backend.busy
         backend.disconnect_device("spectrometer", snapshots.append)
         assert not snapshots[-1].any_connected
         backend.connect_all(

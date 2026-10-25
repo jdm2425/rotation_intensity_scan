@@ -356,10 +356,18 @@ remains an explicit GUI action.
 The current interface provides a persistent safety header, simulated connection
 and manual-control panels, a continuous Alignment / Live Spectrum workspace,
 scan preflight, synthetic scan spectra/progress, incremental format-5 saving,
-safe cancellation, and saved-experiment summary loading. The alignment view
+safe cancellation, and saved-experiment summary loading. Live view requires
+only the spectrometer connection, independently of other devices or probe
+position; experiment scan interlocks still apply. GUI plots use inward ticks
+and subtle grids in both themes. The alignment view
 supports live integration-time and averaging changes, background capture and
 subtraction, axis limits, autoscaling, pause/resume, and pickle-free manual
-spectrum saves. A prominent banner identifies the active mode.
+spectrum saves, including paused snapshots. A plot toolbar provides Pan,
+Log Y, and Fit spectrum. Alignment displays the connected model and accepted
+exposure range, with a disconnected-only USB backend selector for other Ocean
+models such as OceanFX. See `docs/SPECTROMETER_PANEL_REVIEW.md` for tested
+behaviour and the remaining physical compatibility checks.
+A prominent banner identifies the active mode.
 
 The Saved Data tab can create or open a portable `.risproject` campaign file.
 The manifest uses relative paths only; its sibling `*_data` directory contains
@@ -405,8 +413,13 @@ available on both setup tabs; none starts without a path warning and approval.
 Hardware mode also owns the Ophir Juno and enables guarded incident-power
 measurement. The existing retractable-probe interlock performs the motion and
 shutter sequence, while every raw trace is saved under
-`results/power_measurements`. The GUI uses `>800`, fixed `30.0mW`, and rejects
-invalid/status-flagged samples or a positive raw sample above 20 mW.
+`results/power_measurements`. The GUI uses `>800` and rejects invalid/status-flagged
+samples or a positive raw sample above the Settings experiment power limit
+(default 20 mW). Limits above 30 mW use the verified `AUTO` range; lower limits
+use `30.0mW`. Settings also supports a persistent, readback-verified PI velocity
+override up to PI's 500 mm/s unloaded rating for the V-408.132020, subject to
+controller acceptance and readback. The startup cap is separate. Its default keeps the
+controller's velocity; applying an override does not command movement.
 
 The Scan Setup tab enables real scans when `Waveplate angle (deg)` is selected.
 It measures one guarded power trace per waveplate block, then records every
@@ -424,12 +437,21 @@ two-times optical-polarisation conversion.
 
 Selecting `Target power (mW)` exposes the reviewed monotonic branch endpoints,
 direction, tolerance, iteration/angle-step bounds, and an optional saved
-Malus-law calibration. Each target starts with fresh endpoint measurements and
-keeps the probe inserted only for its bounded feedback block. Every feedback
+Malus-law calibration. GUI scans default to predicting successive target angles
+from verified feedback in the current scan, then measuring each candidate
+afresh. The first target and failed predictions use fresh endpoint measurements;
+disable `Predict successive targets from this scan's feedback` to bracket every
+target. The probe stays inserted only for its bounded feedback block. Every feedback
 attempt and trace is persisted before sample spectra; calibration supplies only
 an initial guess and never replaces measured feedback. A validated copy of the
 selected calibration is saved inside each run, and `config.json` records its
 experiment-relative path rather than a machine-specific absolute path.
+
+Live Run previews each detector exposure even when internal averaging is
+enabled. The dashed preview is separate from completed replicate means and does
+not add exposures, saved measurements, or harmonic results. The exposure budget
+explains how internal averages multiply independent spectra per point.
+Hardware GUI runs also save flushed phase diagnostics in `timings.jsonl`.
 
 The Calibration tab can build that file from a reviewed start/stop/step map.
 It plots measurements live, saves raw traces and the growing CSV, identifies the

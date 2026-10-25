@@ -11,7 +11,7 @@ import time
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import QEvent, QSettings, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QCloseEvent, QFont, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -49,18 +49,23 @@ from PySide6.QtWidgets import (
 from data.data_loader import load_experiment
 from gui.campaign_project import CampaignProject, PROJECT_SUFFIX
 from gui.hardware_worker import HardwareWorker
+from gui.spectrum_plot_interaction import SpectrumPlotInteraction
 from gui.state import (
     CalibrationRequest,
+    DEFAULT_MAXIMUM_POWER_MW,
+    MAXIMUM_POWER_SETTING_MW,
     ConnectionState,
     GuiSnapshot,
     LiveViewRequest,
     ScanRequest,
+    ScanPreview,
     TargetPowerRequest,
     inclusive_range,
     parse_harmonic_windows,
     parse_number_list,
 )
-from hardware.config import POWER_METER_STAGE
+from hardware.config import POWER_METER_STAGE, SPECTROMETER
+from hardware.devices.linear.pi_stage import stage_maximum_velocity_mm_s
 
 
 class CampaignMainWindow(QMainWindow):
@@ -81,6 +86,8 @@ class CampaignMainWindow(QMainWindow):
     measure_power_requested = Signal()
     scan_requested = Signal(object)
     live_requested = Signal(object)
+    spectrometer_backend_requested = Signal(str)
+    save_live_snapshot_requested = Signal(object)
     connect_device_requested = Signal(str, str)
     disconnect_device_requested = Signal(str)
     mode_requested = Signal(str)
@@ -122,6 +129,12 @@ class CampaignMainWindow(QMainWindow):
         self._live_running = False
         self._calibration_running = False
         self._latest_live_spectrum = None
+        self._live_error = ""
+        self._live_last_frame_at = 0.0
+        self._live_wait_warning = False
+        self._live_display_timer = QTimer(self)
+        self._live_display_timer.setInterval(100)
+        self._live_display_timer.timeout.connect(self._consume_live_frame)
         self._ever_fully_connected = False
         self._connection_fault = False
         self._connection_in_progress = False
@@ -137,6 +150,10 @@ class CampaignMainWindow(QMainWindow):
         self._dashboard_last_render_monotonic = 0.0
         self._dashboard_refresh_interval_s = 0.25
         self._dashboard_render_count = 0
+        self._latest_scan_preview: ScanPreview | None = None
+        self._scan_preview_timer = QTimer(self)
+        self._scan_preview_timer.setInterval(100)
+        self._scan_preview_timer.timeout.connect(self._consume_scan_preview)
         self._device_table_keys: tuple[str, ...] = ()
         self._device_table_snapshots: dict[str, object] = {}
         self._device_connect_buttons: dict[str, QPushButton] = {}
@@ -144,6 +161,9 @@ class CampaignMainWindow(QMainWindow):
         self._scan_connection_loss_reported = False
         self._scan_failed_message = ""
         self.serial_fields: dict[str, QLineEdit] = {}
+        self._position_controls: list[
+            tuple[str, QDoubleSpinBox, QLabel, QPushButton]
+        ] = []
         self._build_ui()
         self._apply_rotation_target_labels()
         self._install_wheel_guards()
@@ -388,7 +408,7 @@ class CampaignMainWindow(QMainWindow):
         self.waveplate_position = self._angle_box()
         self.sample_position = self._angle_box()
         grid.addWidget(QLabel("Waveplate target (deg)"), 0, 0)
-        grid.addWidget(self.waveplate_position, 0, 1)
+        grid.addWidget(self._position_target_control("waveplate", self.waveplate_position), 0, 1)
         waveplate_move = QPushButton("Move waveplate")
         waveplate_move.clicked.connect(
             lambda: self.move_stage_requested.emit(
@@ -398,7 +418,7 @@ class CampaignMainWindow(QMainWindow):
         grid.addWidget(waveplate_move, 0, 2)
         self.devices_sample_target_label = QLabel("Sample target (deg)")
         grid.addWidget(self.devices_sample_target_label, 1, 0)
-        grid.addWidget(self.sample_position, 1, 1)
+        grid.addWidget(self._position_target_control("sample", self.sample_position), 1, 1)
         sample_move = QPushButton("Move sample")
         self.devices_sample_move = sample_move
         sample_move.clicked.connect(
@@ -425,7 +445,7 @@ class CampaignMainWindow(QMainWindow):
             lambda: self._request_pi_move(self.devices_pi_target.value())
         )
         grid.addWidget(QLabel("PI target (mm)"), 4, 0)
-        grid.addWidget(self.devices_pi_target, 4, 1)
+        grid.addWidget(self._position_target_control("power_meter_stage", self.devices_pi_target), 4, 1)
         grid.addWidget(self.devices_pi_move, 4, 2)
         self.devices_reference_pi = QPushButton("Reference / home PI stage")
         self.devices_reference_pi.clicked.connect(self._request_pi_reference)
@@ -488,9 +508,22 @@ class CampaignMainWindow(QMainWindow):
         self.live_integration_time.setDecimals(3)
         self.live_integration_time.setValue(10.0)
         self.live_integration_time.setSuffix(" ms")
+        self.live_integration_time.setKeyboardTracking(False)
+        self.live_driver = QComboBox()
+        for label, backend in (("Python USB (SR)", "pyseabreeze"),
+                               ("Native SeaBreeze USB (OceanFX)", "cseabreeze"),
+                               ("Automatic fallback", "auto")):
+            self.live_driver.addItem(label, backend)
+        selected_driver = str(self.settings.value("devices/spectrometer_backend", SPECTROMETER.backend)) if self._settings_enabled else SPECTROMETER.backend
+        self.live_driver.setCurrentIndex(max(0, self.live_driver.findData(selected_driver)))
+        self.live_driver.currentIndexChanged.connect(self._select_live_driver)
+        self.live_device_info = QLabel("Connect a spectrometer to display its model and exposure range.")
+        self.live_device_info.setWordWrap(True)
         self.live_averages = QSpinBox()
         self.live_averages.setRange(1, 1000)
         self.live_averages.setValue(1)
+        self.live_averages.setKeyboardTracking(False)
+        self.live_exposure_estimate = QLabel()
         self.live_refresh = QDoubleSpinBox()
         self.live_refresh.setRange(0.02, 5.0)
         self.live_refresh.setValue(0.1)
@@ -515,8 +548,11 @@ class CampaignMainWindow(QMainWindow):
         self.live_output_browse = QPushButton("Browse…")
         self.live_output_browse.clicked.connect(self._browse_live_output)
         output_layout.addWidget(self.live_output_browse)
+        form.addRow("Spectrometer driver", self.live_driver)
+        form.addRow("Instrument", self.live_device_info)
         form.addRow("Integration time", self.live_integration_time)
         form.addRow("Internal averages", self.live_averages)
+        form.addRow("Nominal frame exposure", self.live_exposure_estimate)
         self.live_refresh_label = QLabel("Refresh interval")
         form.addRow(self.live_refresh_label, self.live_refresh)
         form.addRow("Scaling", self.live_autoscale)
@@ -546,14 +582,15 @@ class CampaignMainWindow(QMainWindow):
         )
         self.live_save_button = QPushButton("Save displayed spectrum")
         self.live_save_button.setEnabled(False)
-        self.live_save_button.clicked.connect(
-            lambda: self.worker.queue_live_save(Path(self.live_output.text()))
-        )
+        self.live_save_button.clicked.connect(self._save_live_display)
         form.addRow("Background", self.live_capture_background)
         form.addRow("Subtraction", self.live_background_enabled)
         form.addRow("Manual snapshot", self.live_save_button)
         self.live_status = QLabel("Live view stopped")
         self.live_status.setWordWrap(True)
+        self.live_readiness = QLabel()
+        self.live_readiness.setWordWrap(True)
+        form.addRow("Acquisition readiness", self.live_readiness)
         form.addRow("Status", self.live_status)
         note = QLabel(
             "For alignment, the displayed spectrum may be background-subtracted, "
@@ -598,8 +635,13 @@ class CampaignMainWindow(QMainWindow):
         self.alignment_measure_power_button = measure_power_button
         self.alignment_set_power_button = set_power_button
         measure_power_button.clicked.connect(self._alignment_measure_power)
-        hardware_form.addRow(self.alignment_waveplate_target, waveplate_button)
-        hardware_form.addRow(self.alignment_sample_target, sample_button)
+        hardware_form.addRow(
+            self._position_target_control("waveplate", self.alignment_waveplate_target),
+            waveplate_button,
+        )
+        hardware_form.addRow(
+            self._position_target_control("sample", self.alignment_sample_target), sample_button,
+        )
         hardware_form.addRow(self.alignment_power_target, set_power_button)
         hardware_form.addRow("Power measurement", measure_power_button)
         self.alignment_open_shutter = QPushButton("Open shutter")
@@ -617,7 +659,10 @@ class CampaignMainWindow(QMainWindow):
         self.alignment_pi_move.clicked.connect(
             lambda: self._request_pi_move(self.alignment_pi_target.value())
         )
-        hardware_form.addRow(self.alignment_pi_target, self.alignment_pi_move)
+        hardware_form.addRow(
+            self._position_target_control("power_meter_stage", self.alignment_pi_target),
+            self.alignment_pi_move,
+        )
         self.alignment_reference_pi = QPushButton("Reference / home PI stage")
         self.alignment_reference_pi.clicked.connect(self._request_pi_reference)
         self.alignment_home_waveplate = QPushButton("Home waveplate")
@@ -673,13 +718,53 @@ class CampaignMainWindow(QMainWindow):
 
         plot_group = QGroupBox("Alignment spectrum")
         plot_layout = QVBoxLayout(plot_group)
+        plot_toolbar = QHBoxLayout()
+        self.live_pan = QPushButton("Pan")
+        self.live_pan.setCheckable(True)
+        self.live_pan.setToolTip("Enable and drag inside the plot to pan both axes. Middle-drag also pans.")
+        self.live_log_y = QCheckBox("Log Y")
+        self.live_fit = QPushButton("Fit spectrum")
+        self.live_fit.setToolTip("Restore automatic wavelength and intensity ranges.")
+        plot_toolbar.addWidget(self.live_pan)
+        plot_toolbar.addWidget(self.live_log_y)
+        plot_toolbar.addStretch()
+        plot_toolbar.addWidget(self.live_fit)
+        plot_layout.addLayout(plot_toolbar)
         self.alignment_figure = Figure(figsize=(9, 6), tight_layout=True)
         self.alignment_axes = self.alignment_figure.add_subplot(111)
         self.alignment_axes.set_xlabel("Wavelength (nm)")
         self.alignment_axes.set_ylabel("Counts")
         self.alignment_axes.set_title("Start live view to display a spectrum")
+        self._alignment_line, = self.alignment_axes.plot([], [], lw=1.4, color="#1769aa")
+        self.alignment_axes.grid(True, alpha=0.25)
         self.alignment_canvas = FigureCanvasQTAgg(self.alignment_figure)
+        self.alignment_canvas.setMouseTracking(True)
+        self.alignment_canvas.setToolTip(
+            "Drag the y-axis up to zoom in or down to zoom out. "
+            "Enable Autoscale vertical axis to reset. Hover over the spectrum to inspect a point."
+        )
         plot_layout.addWidget(self.alignment_canvas)
+        cursor_labels = QHBoxLayout()
+        self.live_cursor_wavelength = QLabel("lambda = — nm")
+        self.live_cursor_counts = QLabel("counts = —")
+        for label in (self.live_cursor_wavelength, self.live_cursor_counts):
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setToolTip("Actual displayed spectrum point, including any background subtraction.")
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            cursor_labels.addWidget(label, 1)
+        plot_layout.addLayout(cursor_labels)
+        self.alignment_interaction = SpectrumPlotInteraction(
+            self.alignment_axes, self._alignment_line,
+            on_y_limits=self._set_dragged_live_y_limits,
+            on_point=self._show_live_cursor_point,
+            on_x_limits=self._set_panned_live_x_limits,
+        )
+        self.live_pan.toggled.connect(self.alignment_interaction.set_pan_enabled)
+        self.live_log_y.toggled.connect(self._set_live_log_y)
+        self.live_fit.clicked.connect(self._fit_live_spectrum)
+        self.live_plot_note = QLabel("")
+        self.live_plot_note.setWordWrap(True)
+        plot_layout.addWidget(self.live_plot_note)
         outer.addWidget(plot_group, 5)
 
         self.live_integration_time.valueChanged.connect(self._queue_live_settings)
@@ -692,6 +777,9 @@ class CampaignMainWindow(QMainWindow):
         ):
             field.editingFinished.connect(self._redraw_alignment)
         self.live_autoscale.toggled.connect(self._redraw_alignment)
+        self.live_integration_time.valueChanged.connect(self._update_live_exposure_estimate)
+        self.live_averages.valueChanged.connect(self._update_live_exposure_estimate)
+        self._update_live_exposure_estimate()
         return page
 
     def _build_calibration_tab(self) -> QWidget:
@@ -865,6 +953,13 @@ class CampaignMainWindow(QMainWindow):
         self.target_minimum_step.setSuffix(" deg")
         self.power_calibration = QLineEdit()
         self.power_calibration.setPlaceholderText("Optional malus_calibration.json")
+        self.reuse_power_feedback = QCheckBox("Predict successive targets from this scan's feedback")
+        self.reuse_power_feedback.setChecked(True)
+        self.reuse_power_feedback.setToolTip(
+            "Every target is measured afresh. Full endpoint bracketing is used after "
+            "a pause, stale feedback, or a poor prediction. No power readings are shortened."
+        )
+        self.reuse_power_feedback.toggled.connect(self._update_preflight)
         self.spectra_per_point = QSpinBox()
         self.spectra_per_point.setRange(1, 1000)
         self.spectra_per_point.setValue(10)
@@ -875,6 +970,12 @@ class CampaignMainWindow(QMainWindow):
         self.averages = QSpinBox()
         self.averages.setRange(1, 1000)
         self.averages.setValue(1)
+        self.averages.setToolTip(
+            "Sequential detector exposures averaged into each saved spectrum. "
+            "The quick plot previews each exposure; completed spectra also form a replicate mean."
+        )
+        self.exposure_budget = QLabel()
+        self.exposure_budget.setWordWrap(True)
         self.background = QCheckBox("Acquire shutter-closed pre-scan background")
         self.background.setChecked(True)
         self.experiment_name = QLineEdit("campaign_scan")
@@ -913,9 +1014,11 @@ class CampaignMainWindow(QMainWindow):
         form.addRow("Maximum feedback iterations", self.target_iterations)
         form.addRow("Minimum feedback angle step", self.target_minimum_step)
         form.addRow("Optional power calibration", self.power_calibration)
+        form.addRow("Power feedback", self.reuse_power_feedback)
         form.addRow("Independent spectra per point", self.spectra_per_point)
         form.addRow("Integration time", self.integration_time)
         form.addRow("Internal averages", self.averages)
+        form.addRow("Exposure budget", self.exposure_budget)
         form.addRow("Background", self.background)
         form.addRow("Experiment name", self.experiment_name)
         form.addRow("Output directory", output_row)
@@ -1179,6 +1282,28 @@ class CampaignMainWindow(QMainWindow):
         self.power_poll_setting.setRange(0.01, 10.0)
         self.power_poll_setting.setValue(self._operator_settings["power_poll_interval_s"])
         self.power_poll_setting.setSuffix(" s")
+        self.maximum_power_setting = QDoubleSpinBox()
+        self.maximum_power_setting.setRange(0.001, MAXIMUM_POWER_SETTING_MW)
+        self.maximum_power_setting.setDecimals(3)
+        self.maximum_power_setting.setSuffix(" mW")
+        self.maximum_power_setting.setValue(self._operator_settings["maximum_power_mw"])
+        self.maximum_power_setting.setToolTip(
+            "Abort on any positive raw power sample above this limit. Limits above "
+            "30 mW select the verified Ophir AUTO range."
+        )
+        self.pi_velocity_setting = QDoubleSpinBox()
+        self.pi_velocity_setting.setRange(0.0, stage_maximum_velocity_mm_s(POWER_METER_STAGE.stage_model))
+        self.pi_velocity_setting.setDecimals(3)
+        self.pi_velocity_setting.setSingleStep(0.1)
+        self.pi_velocity_setting.setSuffix(" mm/s")
+        self.pi_velocity_setting.setSpecialValueText("Keep controller velocity")
+        self.pi_velocity_setting.setValue(self._operator_settings["pi_velocity_mm_s"])
+        self.pi_velocity_setting.setToolTip(
+            f"PI {POWER_METER_STAGE.stage_model} maximum unloaded velocity: "
+            f"{self.pi_velocity_setting.maximum():g} mm/s; controller limits may be lower. "
+            "An explicit velocity is applied and read back while idle. "
+            "Zero retains the controller setting; this never moves the stage."
+        )
         form.addRow("Rotation readback tolerance", self.rotation_tolerance_setting)
         form.addRow("Saturation warning threshold", self.saturation_setting)
         form.addRow("Probe insertion position", self.probe_in_setting)
@@ -1186,6 +1311,8 @@ class CampaignMainWindow(QMainWindow):
         form.addRow("Power measurement duration", self.power_duration_setting)
         form.addRow("Power sensor settling time", self.power_settle_setting)
         form.addRow("Power polling interval", self.power_poll_setting)
+        form.addRow("Experiment power limit", self.maximum_power_setting)
+        form.addRow("PI stage velocity", self.pi_velocity_setting)
         buttons = QWidget()
         button_layout = QHBoxLayout(buttons)
         button_layout.setContentsMargins(0, 0, 0, 0)
@@ -1205,8 +1332,8 @@ class CampaignMainWindow(QMainWindow):
             "• hardware serial defaults and model assignments\n"
             "• shutter state mapping (0 open, 1 closed)\n"
             "• rotation-stage velocity, driver timeout, and homing behaviour\n"
-            "• PI travel limits, velocity, and driver position tolerance\n"
-            "• Ophir wavelength/range selection, status filtering, and safety ceiling\n\n"
+            "• PI travel limits, automatic startup velocity cap, and driver position tolerance\n"
+            "• Ophir wavelength selection and raw-status filtering\n\n"
             "Per-run acquisition, scan, plotting, and output settings remain on their "
             "relevant workflow tabs."
         )
@@ -1222,6 +1349,8 @@ class CampaignMainWindow(QMainWindow):
             "power_measurement_duration_s": 10.0,
             "power_settle_time_s": 3.0,
             "power_poll_interval_s": 0.1,
+            "maximum_power_mw": DEFAULT_MAXIMUM_POWER_MW,
+            "pi_velocity_mm_s": 0.0,
         }
         if not self._settings_enabled:
             return defaults
@@ -1252,6 +1381,10 @@ class CampaignMainWindow(QMainWindow):
             loaded["power_settle_time_s"] = defaults["power_settle_time_s"]
         if not 0.01 <= loaded["power_poll_interval_s"] <= 10.0:
                 loaded["power_poll_interval_s"] = defaults["power_poll_interval_s"]
+        if not 0 < loaded["maximum_power_mw"] <= MAXIMUM_POWER_SETTING_MW:
+            loaded["maximum_power_mw"] = defaults["maximum_power_mw"]
+        if not 0 <= loaded["pi_velocity_mm_s"] <= stage_maximum_velocity_mm_s(POWER_METER_STAGE.stage_model):
+            loaded["pi_velocity_mm_s"] = defaults["pi_velocity_mm_s"]
         return loaded
 
     def _load_theme(self) -> str:
@@ -1279,6 +1412,11 @@ class CampaignMainWindow(QMainWindow):
         self.statusBar().showMessage(f"{theme.title()} appearance applied.", 3000)
 
     def _apply_operator_settings(self) -> None:
+        if self._live_running or self._scan_running or self._calibration_running or (
+            self._latest_snapshot and self._latest_snapshot.busy
+        ):
+            self._show_error("Stop the active operation before applying settings.")
+            return
         if np.isclose(
             self.probe_in_setting.value(),
             self.probe_out_setting.value(),
@@ -1316,12 +1454,15 @@ class CampaignMainWindow(QMainWindow):
             "power_measurement_duration_s": self.power_duration_setting.value(),
             "power_settle_time_s": self.power_settle_setting.value(),
             "power_poll_interval_s": self.power_poll_setting.value(),
+            "maximum_power_mw": self.maximum_power_setting.value(),
+            "pi_velocity_mm_s": self.pi_velocity_setting.value(),
         }
         if self._settings_enabled:
             for key, value in self._operator_settings.items():
                 self.settings.setValue(f"operator/{key}", value)
         self.settings_requested.emit(dict(self._operator_settings))
         self._log("Operator settings applied and remembered.")
+        self._update_preflight()
 
     def _reset_operator_settings(self) -> None:
         self.rotation_tolerance_setting.setValue(0.05)
@@ -1331,6 +1472,8 @@ class CampaignMainWindow(QMainWindow):
         self.power_duration_setting.setValue(10.0)
         self.power_settle_setting.setValue(3.0)
         self.power_poll_setting.setValue(0.1)
+        self.maximum_power_setting.setValue(DEFAULT_MAXIMUM_POWER_MW)
+        self.pi_velocity_setting.setValue(0.0)
         self._apply_operator_settings()
 
     def _start_worker(self) -> None:
@@ -1359,12 +1502,13 @@ class CampaignMainWindow(QMainWindow):
         self.scan_requested.connect(self.worker.run_scan)
         self.calibration_requested.connect(self.worker.run_calibration)
         self.live_requested.connect(self.worker.run_live_view)
+        self.spectrometer_backend_requested.connect(self.worker.set_spectrometer_backend)
+        self.save_live_snapshot_requested.connect(self.worker.save_live_snapshot)
         self.worker.snapshot_changed.connect(self._show_snapshot)
         self.worker.measurement_acquired.connect(self._show_measurement)
         self.worker.log_message.connect(self._log)
         self.worker.operation_failed.connect(self._show_error)
         self.worker.scan_finished.connect(self._scan_finished)
-        self.worker.live_spectrum_acquired.connect(self._show_live_spectrum)
         self.worker.live_finished.connect(self._live_finished)
         self.worker.mode_changed.connect(self._mode_changed)
         self.worker.pi_reference_required.connect(self._offer_pi_reference)
@@ -1377,6 +1521,13 @@ class CampaignMainWindow(QMainWindow):
         self.worker_thread.started.connect(self.worker.publish_initial_state)
         self.worker_thread.start()
         self.settings_requested.emit(dict(self._operator_settings))
+        self.spectrometer_backend_requested.emit(str(self.live_driver.currentData()))
+
+    def _select_live_driver(self, _index: int) -> None:
+        backend = str(self.live_driver.currentData())
+        if self._settings_enabled:
+            self.settings.setValue("devices/spectrometer_backend", backend)
+        self.spectrometer_backend_requested.emit(backend)
 
     def _request_mode_change(self, _index: int) -> None:
         requested = str(self.mode_selector.currentData())
@@ -1451,7 +1602,7 @@ class CampaignMainWindow(QMainWindow):
                 "is constructed in Simulation mode."
             )
             self.live_controls_group.setTitle(
-                "Live spectrometer controls — physical Ocean SR"
+                "Live spectrometer controls — physical Ocean"
                 if hardware
                 else "Live spectrometer controls — simulation"
             )
@@ -1460,7 +1611,7 @@ class CampaignMainWindow(QMainWindow):
             )
             self.live_refresh.setEnabled(not hardware)
             self.live_refresh.setToolTip(
-                "Hardware live view publishes every spectrum as soon as acquisition finishes."
+                "Hardware acquisition runs continuously; the newest spectrum is plotted up to 10 times per second."
                 if hardware
                 else "Delay between synthetic spectra."
             )
@@ -1481,7 +1632,7 @@ class CampaignMainWindow(QMainWindow):
                 "Connect alignment devices" if hardware else "Connect configured devices"
             )
             self.live_start_button.setText(
-                "Start Ocean SR live view" if hardware else "Start simulated live view"
+                "Start live spectrum" if hardware else "Start simulated live view"
             )
             for button in self.manual_hardware_buttons + self.alignment_hardware_buttons:
                 button.setEnabled(not hardware)
@@ -1624,6 +1775,7 @@ class CampaignMainWindow(QMainWindow):
             spectra_per_point=self.spectra_per_point.value(),
             integration_time_ms=self.integration_time.value(),
             averages=self.averages.value(),
+            reuse_power_feedback=self.reuse_power_feedback.isChecked(),
             acquire_background=self.background.isChecked(),
             output_directory=Path(self.output_directory.text()).expanduser(),
             experiment_name=self.experiment_name.text().strip(),
@@ -1641,6 +1793,7 @@ class CampaignMainWindow(QMainWindow):
             ),
             driving_wavelength_nm=self.driving_wavelength.value(),
             harmonic_windows=parse_harmonic_windows(self.harmonic_windows.text()),
+            maximum_power_mw=self._operator_settings["maximum_power_mw"],
         )
 
     def _update_scan_definition_visibility(self) -> None:
@@ -1829,7 +1982,7 @@ class CampaignMainWindow(QMainWindow):
                 f"{request.target_tolerance_mw:g} mW tolerance."
             )
         power_traces = len(request.intensity_values) * (
-            4 + request.target_maximum_iterations
+            (6 if request.reuse_power_feedback else 4) + request.target_maximum_iterations
             if request.intensity_mode == "target_power_mw"
             else 1
         )
@@ -1842,6 +1995,13 @@ class CampaignMainWindow(QMainWindow):
             * request.integration_time_ms
             * request.averages
             / 1000.0
+        )
+        per_spectrum = request.integration_time_ms * request.averages / 1000.0
+        self.exposure_budget.setText(
+            f"{request.integration_time_ms / 1000:g} s x {request.averages} = "
+            f"{per_spectrum:g} s per saved spectrum; "
+            f"{per_spectrum * request.spectra_per_point:g} s per point. "
+            f"Preview after each {request.integration_time_ms / 1000:g} s exposure."
         )
         identities = ""
         if hardware and self._latest_snapshot:
@@ -1863,11 +2023,12 @@ class CampaignMainWindow(QMainWindow):
             f"{len(request.intensity_values)} {coordinate}\n"
             f"{request.spectra_per_point} independent spectra per point\n"
             f"{request.total_spectra} spectra total\n\n"
+            f"Raw-sample power limit: {request.maximum_power_mw:g} mW\n"
             f"Driving wavelength: {request.driving_wavelength_nm:g} nm\n"
             f"Live harmonic windows: {harmonic_summary}\n\n"
-            f"Estimated acquisition/settling time: at least "
-            f"{(power_seconds + detector_seconds) / 60.0:.1f} min plus motion "
-            f"({power_traces} maximum power traces).\n"
+            f"Sample exposure minimum: {detector_seconds / 60.0:.1f} min.\n"
+            f"Power sampling/settling budget: up to {power_seconds / 60.0:.1f} min "
+            f"({power_traces} maximum traces); motion and readout are additional.\n"
             f"Configured PI probe: in {self._operator_settings['probe_in_position_mm']:g} mm, "
             f"out {self._operator_settings['probe_out_position_mm']:g} mm."
             f"{identities}\n\n"
@@ -1928,6 +2089,10 @@ class CampaignMainWindow(QMainWindow):
         self._active_scan_request = request
         self._run_groups.clear()
         self._last_run_measurement = None
+        self._last_run_completed = 0
+        self._latest_scan_preview = None
+        self.worker.take_scan_preview()
+        self._scan_preview_timer.start()
         self._dashboard_render_pending = False
         self._dashboard_last_render_monotonic = 0.0
         self._dashboard_render_count = 0
@@ -2127,6 +2292,7 @@ class CampaignMainWindow(QMainWindow):
             try:
                 request = TargetPowerRequest(
                     target_power_mw=target,
+                    maximum_power_mw=self._operator_settings["maximum_power_mw"],
                     waveplate_min_deg=self.target_branch_min.value(),
                     waveplate_max_deg=self.target_branch_max.value(),
                     monotonic_direction=str(self.target_direction.currentData()),
@@ -2208,34 +2374,35 @@ class CampaignMainWindow(QMainWindow):
         )
         return False
 
-    def _start_live_view(self) -> None:
-        snapshot = self._latest_snapshot
+    def _live_block_reason(self, snapshot: GuiSnapshot | None) -> str:
+        """Explain the same preconditions that enable Start, without hardware calls."""
+
+        if snapshot is None:
+            return "Waiting for device status."
+        if self._connection_in_progress:
+            return "Wait for the device connection attempt to finish."
         connected_keys = {
             device.key
-            for device in (snapshot.devices if snapshot is not None else ())
+            for device in snapshot.devices
             if device.connection is ConnectionState.CONNECTED
         }
-        live_ready = bool(
-            snapshot
-            and (
-                snapshot.all_connected
-                if self._mode != "hardware"
-                else (
-                    "spectrometer" in connected_keys
-                    and snapshot.probe_out is True
-                )
-            )
-        )
-        if not live_ready:
-            self._show_error(
-                "Hardware live view requires the Ocean SR and a connected PI stage "
-                "with the power probe live-verified at its configured out position."
+        if "spectrometer" not in connected_keys:
+            return (
+                "Connect the spectrometer. Close OceanView before connecting here."
                 if self._mode == "hardware"
-                else "Connect the simulated devices before starting live view."
+                else "Connect the simulated spectrometer before starting live view."
             )
+        if snapshot.busy and not self._live_running:
+            return "Another device operation is active; wait for it to finish."
+        return ""
+
+    def _start_live_view(self) -> None:
+        if self._live_running:
             return
-        if snapshot.busy:
-            self._show_error("Another device operation is active.")
+        reason = self._live_block_reason(self._latest_snapshot)
+        if reason:
+            self.live_readiness.setText(f"Blocked: {reason}")
+            self._show_error(reason)
             return
         request = LiveViewRequest(
             integration_time_ms=self.live_integration_time.value(),
@@ -2245,15 +2412,21 @@ class CampaignMainWindow(QMainWindow):
             output_directory=Path(self.live_output.text()).expanduser(),
         )
         self._live_running = True
+        self._live_error = ""
+        self._live_last_frame_at = time.monotonic()
+        self._live_wait_warning = False
+        self.live_readiness.setText("Starting acquisition; keep OceanView closed.")
+        self.worker.take_live_frame()
+        self._live_display_timer.start()
         self.live_start_button.setEnabled(False)
         self.live_stop_button.setEnabled(True)
         self.live_capture_background.setEnabled(True)
         self.live_save_button.setEnabled(True)
         self.live_status.setText(
-            "Streaming Ocean SR spectra as fast as acquisition allows…"
-            if self._mode == "hardware"
-            else "Streaming synthetic spectra…"
+            f"Starting live view — waiting for the first spectrum "
+            f"({request.integration_time_ms:g} ms × {request.averages})…"
         )
+        self._log("Start live view requested; waiting for the first spectrum.")
         self.live_requested.emit(request)
 
     def _stop_live_view(self) -> None:
@@ -2265,29 +2438,40 @@ class CampaignMainWindow(QMainWindow):
         self.live_status.setText("Stopping after the current acquisition…")
 
     def _live_finished(self) -> None:
+        self._consume_live_frame()
+        self._live_display_timer.stop()
         self._live_running = False
+        self.live_save_button.setEnabled(self._latest_live_spectrum is not None)
         self.live_stop_button.setEnabled(False)
-        connected_keys = {
-            device.key
-            for device in (
-                self._latest_snapshot.devices if self._latest_snapshot else ()
-            )
-            if device.connection is ConnectionState.CONNECTED
-        }
-        connected = bool(
-            self._latest_snapshot
-            and (
-                self._latest_snapshot.all_connected
-                if self._mode != "hardware"
-                else "spectrometer" in connected_keys
-            )
-        )
-        probe_safe = bool(
-            self._mode != "hardware"
-            or (self._latest_snapshot and self._latest_snapshot.probe_out is True)
-        )
-        self.live_start_button.setEnabled(connected and probe_safe)
-        self.live_status.setText("Live view stopped")
+        reason = self._live_block_reason(self._latest_snapshot)
+        self.live_start_button.setEnabled(not reason)
+        self.live_readiness.setText(f"Blocked: {reason}" if reason else "Ready to start live view.")
+        self.live_status.setText(self._live_error or "Live view stopped")
+
+    def _save_live_display(self) -> None:
+        directory = Path(self.live_output.text()).expanduser()
+        if self._live_running:
+            self.worker.queue_live_save(directory)
+        else:
+            self.save_live_snapshot_requested.emit(directory)
+
+    def _consume_live_frame(self) -> None:
+        frame = self.worker.take_live_frame()
+        if frame is not None:
+            self._show_live_spectrum(*frame)
+        elif self._live_running and self.live_stop_button.isEnabled():
+            elapsed = time.monotonic() - self._live_last_frame_at
+            expected = self.live_integration_time.value() * self.live_averages.value() / 1000.0
+            if elapsed > max(5.0, 2.0 * expected + 3.0):
+                message = (
+                    f"No spectrum received for {elapsed:.0f} s. "
+                    "Check Devices for connection errors; close OceanView before reconnecting. "
+                    "Pause waits for the current device call to return."
+                )
+                self.live_status.setText(message)
+                if not self._live_wait_warning:
+                    self._log(message)
+                    self._live_wait_warning = True
 
     def _queue_live_settings(self) -> None:
         if self._live_running:
@@ -2297,6 +2481,9 @@ class CampaignMainWindow(QMainWindow):
             )
 
     def _show_live_spectrum(self, raw, displayed, metadata: dict) -> None:
+        self._live_last_frame_at = time.monotonic()
+        self._live_wait_warning = False
+        self.live_readiness.setText("Acquiring spectra.")
         self._latest_live_spectrum = displayed
         available = bool(metadata.get("background_available"))
         enabled = bool(metadata.get("background_enabled"))
@@ -2312,21 +2499,83 @@ class CampaignMainWindow(QMainWindow):
         )
         self._redraw_alignment()
 
+    def _set_dragged_live_y_limits(self, limits: tuple[float, float]) -> None:
+        with QSignalBlocker(self.live_autoscale):
+            self.live_autoscale.setChecked(False)
+        self.live_y_min.setText(f"{limits[0]:.12g}")
+        self.live_y_max.setText(f"{limits[1]:.12g}")
+
+    def _set_panned_live_x_limits(self, limits: tuple[float, float]) -> None:
+        self.live_x_min.setText(f"{limits[0]:.12g}")
+        self.live_x_max.setText(f"{limits[1]:.12g}")
+
+    def _fit_live_spectrum(self) -> None:
+        for field in (self.live_x_min, self.live_x_max, self.live_y_min, self.live_y_max):
+            field.clear()
+        with QSignalBlocker(self.live_autoscale):
+            self.live_autoscale.setChecked(True)
+        self.alignment_interaction.set_pan_enabled(self.live_pan.isChecked())
+        self._redraw_alignment()
+
+    def _set_live_log_y(self, checked: bool) -> None:
+        # Remove old signed data before switching scales to avoid log warnings.
+        self._alignment_line.set_data([], [])
+        self.alignment_axes.relim()
+        self.alignment_axes.set_yscale("log" if checked else "linear")
+        self.alignment_axes.set_ylim((1, 10) if checked else (0, 1))
+        self.live_y_min.clear()
+        self.live_y_max.clear()
+        with QSignalBlocker(self.live_autoscale):
+            self.live_autoscale.setChecked(True)
+        self.alignment_interaction.set_pan_enabled(self.live_pan.isChecked())
+        self._redraw_alignment()
+
+    def _update_live_exposure_estimate(self, *_args) -> None:
+        duration = self.live_integration_time.value() * self.live_averages.value() / 1000.0
+        self.live_exposure_estimate.setText(f"{duration:g} s + readout/transfer")
+
+    def _update_live_instrument(self, snapshot: GuiSnapshot) -> None:
+        connected = any(device.key == "spectrometer" and device.connection is ConnectionState.CONNECTED
+                        for device in snapshot.devices)
+        limits = snapshot.spectrometer_integration_limits_ms if connected else None
+        low, high = limits or (0.001, 60_000.0)
+        if (self.live_integration_time.minimum(), self.live_integration_time.maximum()) != (low, high):
+            with QSignalBlocker(self.live_integration_time):
+                self.live_integration_time.setRange(low, high)
+        self._update_live_exposure_estimate()
+        self.live_integration_time.setToolTip(
+            f"Accepted driver range: {low:g}–{high:g} ms (1 microsecond below the reported upper endpoint)."
+            if limits else "Connect a spectrometer to load its accepted exposure range."
+        )
+        self.live_device_info.setText(
+            f"{snapshot.spectrometer_model or 'Ocean spectrometer'} · {snapshot.spectrometer_backend}\n"
+            + (f"Exposure range: {low:g}–{high:g} ms" if limits else "Exposure range not reported by driver")
+            if connected else "Connect a spectrometer to display its model and exposure range."
+        )
+        self.live_driver.setEnabled(self._mode == "hardware" and not connected
+                                    and not snapshot.busy and not self._connection_in_progress)
+
+    def _show_live_cursor_point(self, point: tuple[float, float] | None) -> None:
+        self.live_cursor_wavelength.setText(
+            "lambda = — nm" if point is None else f"lambda = {point[0]:.3f} nm"
+        )
+        self.live_cursor_counts.setText(
+            "counts = —" if point is None else f"counts = {point[1]:,.3f}"
+        )
+
     def _redraw_alignment(self) -> None:
         spectrum = self._latest_live_spectrum
         if spectrum is None:
             return
-        self.alignment_axes.clear()
-        self.alignment_axes.plot(
-            spectrum.wavelengths,
-            spectrum.intensities,
-            lw=1.2,
-            color="#1769aa",
-        )
-        self.alignment_axes.set_xlabel("Wavelength (nm)")
-        self.alignment_axes.set_ylabel("Counts")
+        had_data = len(self._alignment_line.get_xdata()) > 0
+        intensities = np.asarray(spectrum.intensities, dtype=float)
+        log_y = self.live_log_y.isChecked()
+        plotted = np.where(intensities > 0, intensities, np.nan) if log_y else intensities
+        self._alignment_line.set_data(spectrum.wavelengths, plotted)
+        self.alignment_axes.set_ylabel("Counts (log scale)" if log_y else "Counts")
+        model = (self._latest_snapshot.spectrometer_model if self._latest_snapshot else "")
         self.alignment_axes.set_title(
-            f"{'Ocean SR' if self._mode == 'hardware' else 'Simulated Ocean SR'} — "
+            f"{(model or 'Ocean spectrometer') if self._mode == 'hardware' else 'Simulated spectrometer'} — "
             f"{spectrum.integration_time_ms:g} ms, "
             f"{spectrum.averages} average(s)"
         )
@@ -2334,18 +2583,50 @@ class CampaignMainWindow(QMainWindow):
             x_limits = self._optional_limits(self.live_x_min, self.live_x_max)
             y_limits = self._optional_limits(self.live_y_min, self.live_y_max)
         except ValueError as error:
-            self.statusBar().showMessage(str(error), 4000)
+            self.live_plot_note.setText(str(error))
             return
+        note = ""
+        if log_y:
+            hidden = int(np.count_nonzero(intensities <= 0))
+            if hidden:
+                note = f"Log Y: {hidden} non-positive samples hidden; stored data are unchanged."
+            if not np.isfinite(plotted).any():
+                note = "No positive counts to display on Log Y. Switch to linear to see signed data."
+            if y_limits is not None and min(y_limits) <= 0:
+                note += " Log Y requires positive Y limits; current range retained."
+                y_limits = None
+        self.alignment_axes.set_autoscalex_on(x_limits is None)
+        self.alignment_axes.set_autoscaley_on(self.live_autoscale.isChecked() or not had_data)
+        self.alignment_axes.relim()
+        self.alignment_axes.autoscale_view()
+        if log_y and not np.isfinite(plotted).any():
+            self.alignment_axes.set_ylim(1, 10)
         if x_limits is not None:
             self.alignment_axes.set_xlim(*x_limits)
         if not self.live_autoscale.isChecked() and y_limits is not None:
             self.alignment_axes.set_ylim(*y_limits)
-        self.alignment_axes.grid(True, alpha=0.25)
         self._style_axes(self.alignment_axes)
+        self.live_plot_note.setText(note)
+        self.alignment_interaction.refresh_selection(draw=False)
         self.alignment_canvas.draw_idle()
 
     def _show_snapshot(self, snapshot: GuiSnapshot) -> None:
+        old_device = next((device for device in self._latest_snapshot.devices if device.key == "spectrometer"), None) if self._latest_snapshot else None
+        new_device = next((device for device in snapshot.devices if device.key == "spectrometer"), None)
+        if (new_device is not None and new_device.connection is ConnectionState.CONNECTED
+                and (old_device is None or old_device.connection is not ConnectionState.CONNECTED
+                     or old_device.identity != new_device.identity)):
+            self._latest_live_spectrum = None
+            self._alignment_line.set_data([], [])
+            self.alignment_interaction.refresh_selection(draw=False)
+            self.live_save_button.setEnabled(False)
+            with QSignalBlocker(self.live_background_enabled):
+                self.live_background_enabled.setChecked(False)
+            self.live_background_enabled.setEnabled(False)
+            self.alignment_canvas.draw_idle()
         self._latest_snapshot = snapshot
+        self._update_live_instrument(snapshot)
+        self._update_position_controls(snapshot)
         hardware = self._mode == "hardware"
         if (
             self._scan_running
@@ -2556,22 +2837,17 @@ class CampaignMainWindow(QMainWindow):
             for button in (self.manual_stage_buttons[1], self.alignment_stage_buttons[1]):
                 button.setEnabled("sample" in connected_keys and not snapshot.busy)
             self.safe_button.setEnabled(bool(connected_keys))
-        live_devices_ready = (
-            snapshot.all_connected
-            if not hardware
-            else "spectrometer" in connected_keys and snapshot.probe_out is True
-        )
+        live_block_reason = self._live_block_reason(snapshot)
         self.live_start_button.setEnabled(
-            live_devices_ready
+            not live_block_reason
             and not snapshot.busy
             and not self._live_running
         )
-        if hardware and snapshot.probe_out is not True:
-            self.live_start_button.setToolTip(
-                "Move the PI probe to the configured retraction position before acquisition."
+        self.live_start_button.setToolTip(live_block_reason)
+        if not self._live_running:
+            self.live_readiness.setText(
+                f"Blocked: {live_block_reason}" if live_block_reason else "Ready to start live view."
             )
-        else:
-            self.live_start_button.setToolTip("")
         if self._connection_in_progress:
             for button in self._connection_exclusive_buttons():
                 button.setEnabled(False)
@@ -2818,6 +3094,9 @@ class CampaignMainWindow(QMainWindow):
         group_key = (series_value, float(measurement.sample_angle_deg))
         group = self._run_groups.setdefault(group_key, [])
         if record:
+            if (self._latest_scan_preview is not None
+                    and self._latest_scan_preview.completed_spectra < completed):
+                self._latest_scan_preview = None
             group.append(measurement)
             self._last_run_measurement = measurement
             self._last_run_completed = completed
@@ -2965,6 +3244,43 @@ class CampaignMainWindow(QMainWindow):
                 record=False,
             )
 
+    def _consume_scan_preview(self) -> None:
+        preview = self.worker.take_scan_preview()
+        if preview is not None and self._scan_running:
+            self._show_scan_preview(preview)
+
+    def _show_scan_preview(self, preview: ScanPreview) -> None:
+        if preview.completed_spectra < self._last_run_completed:
+            return  # A queued preview must never replace its completed result.
+        self._latest_scan_preview = preview
+        self.spectrum_axes.clear()
+        group = self._run_groups.get((preview.series_value, preview.sample_angle_deg), [])
+        if group:
+            self.spectrum_axes.plot(
+                preview.spectrum.wavelengths,
+                np.mean([item.spectrum.intensities for item in group], axis=0),
+                lw=1.4, label=f"Saved mean ({len(group)} spectra)",
+            )
+        self.spectrum_axes.plot(
+            preview.spectrum.wavelengths, preview.spectrum.intensities,
+            lw=1.2, linestyle="--", color="tab:orange",
+            label=f"Current spectrum preview ({preview.averages_completed}/{preview.averages_total} exposures)",
+        )
+        self.spectrum_axes.set_title(
+            f"{self._active_scan_request.rotation_angle_label if self._active_scan_request else 'Sample angle'} "
+            f"{preview.sample_angle_deg:g} deg; intensity setting {preview.series_value:g}"
+        )
+        self.spectrum_axes.set_xlabel("Wavelength (nm)")
+        self.spectrum_axes.set_ylabel("Counts")
+        self.spectrum_axes.legend(loc="best")
+        self._style_axes(self.spectrum_axes)
+        self.run_status.setText(
+            f"{preview.completed_spectra}/{preview.total_spectra} spectra saved | "
+            f"Current spectrum: exposure {preview.averages_completed}/{preview.averages_total} "
+            "(preview)"
+        )
+        self.canvas.draw_idle()
+
     def _schedule_dashboard_render(self) -> None:
         """Coalesce fast acquisitions into a responsive plot refresh."""
 
@@ -2990,6 +3306,8 @@ class CampaignMainWindow(QMainWindow):
             self._last_run_total,
             record=False,
         )
+        if self._latest_scan_preview is not None:
+            self._show_scan_preview(self._latest_scan_preview)
 
     def _plot_quick_series(self, points, *, x_from, label: str) -> None:
         x_values, means, errors = [], [], []
@@ -3067,6 +3385,14 @@ class CampaignMainWindow(QMainWindow):
         self.statusBar().showMessage("Run status copied to clipboard.", 3000)
 
     def _scan_finished(self, completed: bool) -> None:
+        self._scan_preview_timer.stop()
+        self.worker.take_scan_preview()
+        self._latest_scan_preview = None
+        if self._last_run_measurement is None:
+            self.spectrum_axes.clear()
+            self.spectrum_axes.set_title("No completed spectrum saved")
+            self._style_axes(self.spectrum_axes)
+            self.canvas.draw_idle()
         self._render_pending_dashboard()
         self._scan_running = False
         self.rotation_target.setEnabled(True)
@@ -3100,6 +3426,9 @@ class CampaignMainWindow(QMainWindow):
         self._update_preflight()
 
     def _show_error(self, message: str) -> None:
+        if str(message).startswith("Live spectrometer failed:"):
+            self._live_error = str(message)
+            self.live_status.setText(self._live_error)
         if self._scan_running and str(message).lower().startswith("scan failed:"):
             self._scan_failed_message = str(message)
             self._set_scan_activity("fault")
@@ -3307,6 +3636,7 @@ class CampaignMainWindow(QMainWindow):
             "spectra_per_point": self.spectra_per_point.value(),
             "integration_time_ms": self.integration_time.value(),
             "averages": self.averages.value(),
+            "reuse_power_feedback": self.reuse_power_feedback.isChecked(),
             "acquire_background": self.background.isChecked(),
             "experiment_name": self.experiment_name.text(),
             "notes": self.notes.toPlainText(),
@@ -3341,6 +3671,7 @@ class CampaignMainWindow(QMainWindow):
         self.spectra_per_point.setValue(int(values.get("spectra_per_point", self.spectra_per_point.value())))
         self.integration_time.setValue(float(values.get("integration_time_ms", self.integration_time.value())))
         self.averages.setValue(int(values.get("averages", self.averages.value())))
+        self.reuse_power_feedback.setChecked(bool(values.get("reuse_power_feedback", True)))
         self.background.setChecked(bool(values.get("acquire_background", self.background.isChecked())))
         self.experiment_name.setText(str(values.get("experiment_name", self.experiment_name.text())))
         self.notes.setPlainText(str(values.get("notes", self.notes.toPlainText())))
@@ -3381,6 +3712,79 @@ class CampaignMainWindow(QMainWindow):
                 ]
             )
         self.data_summary.setPlainText("\n".join(lines))
+
+    def _position_target_control(self, key: str, target: QDoubleSpinBox) -> QWidget:
+        """Pair every manual move target with live readback and explicit copying."""
+
+        control = QWidget()
+        layout = QVBoxLayout(control)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        current = QLabel("Current: disconnected")
+        current.setWordWrap(True)
+        layout.addWidget(current)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        target.setPrefix("Move to: ")
+        target.setProperty("follow_current_position", True)
+        target.setToolTip(
+            "Follows the current position until edited. Use current copies live "
+            "readback again. Only the Move button commands motion."
+        )
+        target.valueChanged.connect(
+            lambda _: target.setProperty("follow_current_position", False)
+        )
+        # Protect partial edits (e.g. a leading minus) before valueChanged fires.
+        target.lineEdit().textEdited.connect(
+            lambda _: target.setProperty("follow_current_position", False)
+        )
+        use_current = QPushButton("Use current")
+        use_current.setEnabled(False)
+        use_current.setToolTip("Copy the reported position into Move to; does not move hardware.")
+        use_current.clicked.connect(lambda: self._use_current_position(key, target))
+        row.addWidget(target, 1)
+        row.addWidget(use_current)
+        layout.addLayout(row)
+        self._position_controls.append((key, target, current, use_current))
+        return control
+
+    @staticmethod
+    def _position_readback(snapshot: GuiSnapshot, key: str) -> tuple[str, float | None]:
+        device = next((device for device in snapshot.devices if device.key == key), None)
+        if device is None or device.connection is not ConnectionState.CONNECTED:
+            return "disconnected", None
+        unit = "mm" if key == "power_meter_stage" else "deg"
+        parts = device.value.split()
+        try:
+            position = float(parts[0]) if len(parts) == 2 and parts[1] == unit else None
+        except ValueError:
+            position = None
+        if position is not None and not math.isfinite(position):
+            position = None
+        return device.value or "unknown", position
+
+    def _update_position_controls(self, snapshot: GuiSnapshot) -> None:
+        for key, target, current, use_current in self._position_controls:
+            text, position = self._position_readback(snapshot, key)
+            current.setText(f"Current: {text}")
+            valid = position is not None and target.minimum() <= position <= target.maximum()
+            use_current.setEnabled(valid)
+            if (
+                valid and target.property("follow_current_position")
+                and not target.hasFocus() and not target.lineEdit().hasFocus()
+            ):
+                with QSignalBlocker(target):
+                    target.setValue(position)
+
+    def _use_current_position(self, key: str, target: QDoubleSpinBox) -> None:
+        if self._latest_snapshot is None:
+            return
+        _, position = self._position_readback(self._latest_snapshot, key)
+        if position is None or not target.minimum() <= position <= target.maximum():
+            return
+        with QSignalBlocker(target):
+            target.setValue(position)
+        target.setProperty("follow_current_position", True)
 
     @staticmethod
     def _angle_box() -> QDoubleSpinBox:
@@ -3864,6 +4268,8 @@ class CampaignMainWindow(QMainWindow):
         self._apply_plot_theme()
 
     def _apply_plot_theme(self) -> None:
+        if hasattr(self, "_alignment_line"):
+            self._alignment_line.set_color("#6cb6ff" if self._theme == "dark" else "#1769aa")
         for figure_name in ("alignment_figure", "calibration_figure", "figure"):
             figure = getattr(self, figure_name, None)
             if figure is None:
@@ -3881,9 +4287,18 @@ class CampaignMainWindow(QMainWindow):
         axes.title.set_color(colours["text"])
         axes.xaxis.label.set_color(colours["text"])
         axes.yaxis.label.set_color(colours["text"])
-        axes.tick_params(colors=colours["muted"])
+        axes.set_axisbelow(True)
+        axes.minorticks_on()
+        axes.tick_params(
+            axis="both", which="both", direction="in", top=True, right=True,
+            colors=colours["muted"], labelsize=9,
+        )
+        axes.tick_params(which="major", length=5, width=0.8, pad=6)
+        axes.tick_params(which="minor", length=3, width=0.6)
+        axes.grid(True, which="major", color=colours["muted"], alpha=0.12, linewidth=0.6)
         for spine in axes.spines.values():
             spine.set_color(colours["border"])
+            spine.set_linewidth(0.8)
         legend = axes.get_legend()
         if legend is not None:
             legend.get_frame().set_facecolor(colours["panel"])
