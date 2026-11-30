@@ -3,6 +3,36 @@
 ```markdown
 # Development Workflow
 
+## Atomic-save/file-lock regression
+
+```powershell
+python -m tests.test_atomic_io
+```
+
+Uses only temporary directories, injected filesystem failures and, on Windows,
+a native handle opened without delete/rename sharing. It verifies bounded
+recovery, persistent denial, old/temporary file preservation, unrelated errors,
+exactly-once CSV writes, readable completed measurements after failure, original
+exception preservation, failed-entry CSV cleanup, pickle-free archives and
+campaign-project JSON. Sleep is mocked; no hardware is connected. Run
+`tests.test_round_trip`, `tests.test_power_trace_round_trip` and
+`tests.test_campaign_project` alongside it after atomic-save changes.
+
+## Offline scan comparison regression
+
+```powershell
+python -m tests.test_scan_comparison
+```
+
+Uses deterministic saved synthetic runs in temporary directories. Tests cover
+exposure-rate conversion without double averaging, measured versus target power,
+shared power STD versus replicate SEM, independent power attempts, signed
+signals, harmonic/global saturation, moving windows, metadata/geometry checks,
+publication style, custom dark names, exported checksums, unchanged source files,
+input mutation detection and no-overwrite rules. It never connects hardware.
+Keep the existing harmonic-analysis, data-product, reporting, analysis-CLI and
+round-trip regressions passing when changing the comparison workflow.
+
 ## Campaign GUI regression
 
 The GUI backend regression includes operator power/velocity settings: 50 mW

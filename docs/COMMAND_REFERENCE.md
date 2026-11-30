@@ -1,5 +1,41 @@
 # Command Reference
 
+## Windows / OneDrive save failures
+
+An error replacing `run_state.json.tmp` with `run_state.json` is a filesystem
+publication failure. JSON/NPZ saves and project manifests now make seven bounded
+replacement attempts for Windows errors 5/32/33 (2.55 s scheduled waiting),
+without repeating acquisition or CSV append. Persistent failures still stop
+and report the affected file; existing data and the temporary replacement are
+retained. Permanent permissions or an indefinitely held file cannot be fixed
+by retrying.
+
+For reliable acquisition, create the campaign project in a writable local folder
+outside OneDrive, for example `%USERPROFILE%\LabData`, and copy/sync completed
+data afterwards. When a campaign project is open, its location controls the
+managed run directories; changing the scan name does not move them out of
+OneDrive. Close applications holding the affected files. Restart the GUI before
+the next scan to load the revised persistence code. The hardware-free check is
+`python -m tests.test_atomic_io`; it never opens any laboratory device.
+
+## Compare intensity scans at different driving wavelengths (offline)
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.compare_intensity_scans "C:\path\to\run folders" --use-background
+```
+
+Discovers immediate run folders, uses saved driving wavelengths/H5 windows,
+and saves all curves on measured-power axes under a new `results/analysis/`
+directory. Uses the supplied publication style and exports PNG, vector PDF,
+editable SVG, point/replicate CSVs, raw comparisons, window diagnostics and
+source/output hashes. `--no-background` explicitly selects raw data instead.
+`--window-half-width-nm N` overrides windows around driving wavelength/order;
+`--harmonic H7` selects another order; `--sample-angle DEG` selects a shared
+angle; `--output NEW_FOLDER` chooses a fresh output directory. Existing outputs
+and original run folders are not overwritten. No automatic fit, intensity
+conversion or detector-response correction is performed. See
+`docs/SCAN_COMPARISON.md` for interpretation and shared-power error bars.
+
 ### Live alignment acquisition
 
 Close OceanView before connecting the spectrometer in this GUI. Disconnect it

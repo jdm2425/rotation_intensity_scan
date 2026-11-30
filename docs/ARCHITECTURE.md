@@ -3,6 +3,33 @@
 ```markdown
 # Architecture
 
+## Atomic publication and Windows sharing locks
+
+`data.atomic_io.replace_with_retry` is the shared final-publication step for
+DataWriter JSON/NPZ files and GUI campaign manifests. Callers finish, flush,
+fsync and close the temporary file before invoking it. Only Windows errors
+5/32/33 are retried: seven rename attempts with 2.55 s scheduled waiting in
+total. No acquisition, CSV append, serialization or hardware action is repeated.
+Other errors propagate immediately; persistent denial raises without deleting
+the prior target or its temporary replacement. No direct-write fallback or
+persistence-format change is introduced. DataWriter also closes its CSV on
+run-status initialisation failure because Python does not call __exit__ when
+__enter__ raises.
+
+## Folder-level offline comparisons
+
+`analysis.scan_comparison` reuses `harmonic_analysis.analyse_dataset` with saved
+per-run driving wavelengths and harmonic windows, and groups extracted results
+by actual power acquisition rather than requested setpoint alone. Derived
+`ComparisonPoint` records carry rate units, replicate SEM, recorded power STD
+and acquisition IDs. Historical power data never replace missing achieved
+power, and internal averaging is not applied twice.
+`tools.compare_intensity_scans` owns discovery, explicit correction choices,
+source stability hashes and new-directory exports. `plotting.publication_style`
+contains the supplied style; `plotting.scan_comparison_plots` consumes the exact
+derived points for publication figures and diagnostic-only resampled spectra.
+No acquisition model, persistence format or live-hardware path is changed.
+
 ## Campaign GUI boundary
 
 The `gui/` package defaults to an inert Hardware mode and also provides an

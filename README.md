@@ -1,5 +1,17 @@
 # Rotation Intensity Scan
 
+For an offline comparison of intensity scans at different driving wavelengths:
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.compare_intensity_scans "C:\path\to\run folders" --use-background
+```
+
+This discovers the runs, uses their saved H5 windows and achieved powers, and
+saves publication-style comparisons, CSV data and diagnostics under
+`results/analysis/`. Choose `--no-background` for an explicit raw comparison.
+See [the comparison guide](docs/SCAN_COMPARISON.md) for units, error bars and
+future calibrated-intensity analysis.
+
 Python control and acquisition software for rotation- and intensity-dependent
 optical spectroscopy.
 

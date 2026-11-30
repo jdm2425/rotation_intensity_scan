@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
@@ -31,6 +32,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from data.atomic_io import replace_with_retry
+
+logger = logging.getLogger(__name__)
 
 
 class DataWriter:
@@ -155,7 +160,15 @@ class DataWriter:
         self._csv_file.flush()
         os.fsync(self._csv_file.fileno())
         self._opened_at = datetime.now().isoformat()
-        self._write_run_state("open")
+        try:
+            self._write_run_state("open")
+        except BaseException:
+            # __exit__ is not called when __enter__ fails.
+            try:
+                self.close()
+            except Exception:
+                logger.exception("Could not close the measurement index after run initialisation failed")
+            raise
 
         return self
 
@@ -932,7 +945,7 @@ class DataWriter:
             file.flush()
             os.fsync(file.fileno())
 
-        temporary_path.replace(filepath)
+        replace_with_retry(temporary_path, filepath)
 
     def _write_run_state(self, status: str, *, error: str | None = None) -> None:
         """Atomically record whether a run is open, closed, or failed."""
@@ -959,7 +972,7 @@ class DataWriter:
             np.savez_compressed(file, **arrays)
             file.flush()
             os.fsync(file.fileno())
-        temporary_path.replace(filepath)
+        replace_with_retry(temporary_path, filepath)
 
     @classmethod
     def _to_json_compatible(

@@ -3,6 +3,57 @@
 ```markdown
 # Current State
 
+## Windows atomic-save lock recovery (2026-11-27)
+
+The reported OneDrive run failed while replacing `run_state.json.tmp` with
+`run_state.json` after measurement 268. Read-only inspection confirmed 268 CSV
+records and spectrum archives, plus 90 power attempts/traces; the canonical
+loader successfully reloads all of them. The published status file still says
+267/open, while the temporary status records 268/failed. Neither original file
+was modified. The specific process denying replacement is unconfirmed; a
+temporary sharing lock is consistent with the failure after many successful
+writes. Neither file currently has its read-only attribute set.
+
+`data.atomic_io.replace_with_retry` now retries Windows access-denied,
+sharing-violation and lock-violation errors (5/32/33), with seven replacement
+attempts and 2.55 s total scheduled backoff. DataWriter JSON/NPZ publication and
+campaign-project manifests share this helper. Files remain flushed/fsynced and
+closed before replacement. Acquisition, serialisation and CSV append are never
+retried, and existing targets are never deleted or overwritten non-atomically.
+Persistent failure preserves the old target and temporary file and raises the
+original error with local-folder/permission guidance. Failed writer entry now
+closes its CSV handle even though the context manager was not entered.
+
+Nine hardware-free regressions cover transient/persistent errors, unchanged
+old files, no duplicate measurements, failed-entry cleanup, preservation of an
+original acquisition/save exception, pickle-free NPZ and project saves, and a
+native Windows handle lock released between retries. Existing round-trip,
+raw-power, campaign-project, GUI and acquisition-guard regressions pass.
+No physical hardware was connected. Prefer acquiring to a campaign project
+outside OneDrive and copying completed data for sync after the run.
+
+## Multi-wavelength scan comparison (2026-10-25)
+
+`python -m tools.compare_intensity_scans FOLDER --use-background` now compares
+all immediate child runs using saved driving wavelengths and per-run harmonic
+windows (H5 by default). It reuses canonical harmonic extraction, plots achieved
+power against integrated count rate, preserves internal-average semantics,
+groups spectra sharing a power acquisition, and exports mean/SEM with the
+recorded power population STD. Explicit raw/background choices, no target-power
+substitution, harmonic-window saturation checks, independent power attempts,
+input hash stability checks and no-overwrite output rules are tested.
+
+Figures use the requested Laser Physics PhD publication style. Outputs include
+PNG/PDF/editable SVG, exact point and replicate CSVs, raw comparisons, spectral
+window/dark diagnostics, source/output checksums and a readable analysis report.
+No intensity or response calibration is invented. The old plotting prototype's
+200 µm focus assumption is not reused. See `docs/SCAN_COMPARISON.md`.
+Thirteen new hardware-free comparison regressions and the existing harmonic,
+data-product, reporting, CLI and round-trip tests pass. The supplied four Day 5
+runs were analysed read-only: 200 spectra, 20 points, no H5-window saturation;
+11 grouped dark-subtracted means are non-positive and are retained for review.
+No physical hardware was connected.
+
 ## Scan speed and per-exposure preview (2026-10-24)
 
 GUI scans now publish a provisional spectrum after every detector exposure,

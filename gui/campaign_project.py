@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from data.atomic_io import replace_with_retry
+
 
 PROJECT_FORMAT_VERSION = 1
 PROJECT_SUFFIX = ".risproject"
@@ -243,7 +245,7 @@ class CampaignProject:
             json.dump(data, file, indent=2, ensure_ascii=False, allow_nan=False)
             file.flush()
             os.fsync(file.fileno())
-        temporary_path.replace(self.path)
+        replace_with_retry(temporary_path, self.path)
 
     def _managed_path(self, relative_value: str) -> Path:
         relative = Path(relative_value)
