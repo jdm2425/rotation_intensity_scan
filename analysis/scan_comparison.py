@@ -179,6 +179,12 @@ def analyse_run(
     if not points:
         raise ValueError(f"No usable measured-power {harmonic} points in {root.name}; check power and window saturation.")
     warnings = []
+    optics = dataset.config.get("optics", {})
+    if optics.get("input_polarisation_changes_with_power_setting") or optics.get("input_polarisation_changes_with_rotation"):
+        warnings.append(
+            "This optical configuration changes input polarisation with a power or rotation setting. "
+            "Retain both physical mount angles and account for their relative polarisation reference in comparisons."
+        )
     negative = sum(point.signal_mean_rate <= 0 for point in points)
     if negative:
         warnings.append(f"{negative} non-positive mean signal(s); signed values retained, no log transform or clipping.")

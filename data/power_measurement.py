@@ -9,7 +9,7 @@ from typing import Any
 
 @dataclass(frozen=True, slots=True)
 class PowerMeasurementAttempt:
-    """One attempt shared by an intensity block or one spectrum.
+    """One attempt shared by an intensity block, rotation point or one spectrum.
 
     Failed attempts deliberately have no trace ID and no achieved power. Their
     stable attempt ID still lets reporting count the failure once rather than

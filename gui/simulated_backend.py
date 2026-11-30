@@ -13,6 +13,8 @@ import numpy as np
 
 from analysis.measurement import Measurement
 from data.data_writer import DataWriter
+from data.power_measurement import PowerMeasurementAttempt
+from hardware.devices.power_meter.models import PowerSample, PowerTrace
 from experiments.waveplate_calibration import snapshot_calibration_for_experiment
 from gui.state import (
     ConnectionState,
@@ -63,6 +65,7 @@ class SimulatedCampaignBackend:
         self._live_display_spectrum: Spectrum | None = None
         self._live_background: Spectrum | None = None
         self._live_background_enabled = False
+        self._operator_settings: dict[str, float] = {}
 
     @property
     def connected(self) -> bool:
@@ -620,6 +623,9 @@ class SimulatedCampaignBackend:
                         "rotation_target_name": request.rotation_target_name,
                         "rotation_stage_key": "sample",
                         "rotation_angle_semantics": "physical_mount_angle_deg",
+                        "optics": request.optics_metadata,
+                        "power_control_optic": request.power_control_optic,
+                        "power_measurement_cadence": request.power_measurement_cadence,
                         "intensity_values": list(request.intensity_values),
                         "intensity_mode": request.intensity_mode,
                         "spectra_per_point": request.spectra_per_point,
@@ -680,8 +686,19 @@ class SimulatedCampaignBackend:
                         self.beam_power_mw = 1.0 + 0.12 * self.waveplate_angle_deg
                     publish_snapshot(self.snapshot())
 
+                    block_power_mw = float(self.beam_power_mw or 0)
                     for sample_angle in request.sample_angles_deg:
                         self.sample_angle_deg = float(sample_angle)
+                        self.beam_power_mw = block_power_mw
+                        if request.rotation_target == "linear_polariser":
+                            self.beam_power_mw *= 0.1 + 0.9 * np.cos(np.deg2rad(sample_angle)) ** 2
+                        attempt = trace = None
+                        if request.power_measurement_cadence == "per_rotation_point":
+                            self.shutter_closed = True
+                            self._wait_for_scan_resume(publish_log)
+                            if self._cancel.is_set():
+                                return False
+                            attempt, trace = self._simulate_point_power(request, writer)
                         for replicate_index in range(
                             1, request.spectra_per_point + 1
                         ):
@@ -699,6 +716,20 @@ class SimulatedCampaignBackend:
                                 request=request,
                                 replicate_index=replicate_index,
                             )
+                            if request.intensity_mode == "target_power_mw":
+                                measurement.target_power_mw = float(intensity_value)
+                            if attempt is not None and trace is not None:
+                                stats = trace.statistics
+                                measurement.power_mw = stats.arithmetic_mean_power_mw
+                                measurement.power_std_mw = stats.population_standard_deviation_mw
+                                measurement.power_rms_mw = stats.absolute_root_mean_square_power_mw
+                                measurement.power_measurement_duration_s = trace.elapsed_duration_s
+                                measurement.power_measurement_id = attempt.attempt_id
+                                measurement.power_trace_id = trace.trace_id
+                                measurement.power_measurement_status = attempt.status
+                                measurement.power_valid_sample_count = stats.valid_sample_count
+                                measurement.power_total_sample_count = stats.total_sample_count
+                                measurement.power_trace = trace
                             if publish_preview is not None:
                                 for count in range(1, request.averages + 1):
                                     spectrum = measurement.spectrum
@@ -732,6 +763,35 @@ class SimulatedCampaignBackend:
             self.probe_out = True
             self.busy = False
             publish_snapshot(self.snapshot())
+
+    def _simulate_point_power(self, request: ScanRequest, writer) -> tuple[PowerMeasurementAttempt, PowerTrace]:
+        from uuid import uuid4
+
+        power_w = float(self.beam_power_mw) / 1000
+        duration = self._operator_settings.get("power_measurement_duration_s", 10.0)
+        samples = tuple(PowerSample(
+            batch_index=0, index_in_batch=index, raw_value=power_w * factor,
+            raw_timestamp=float(index), raw_status=0, power_w=power_w * factor,
+            timestamp_s=float(index), valid_for_statistics=True,
+        ) for index, factor in enumerate((0.99, 1.01)))
+        trace = PowerTrace(samples=samples, batch_sizes=(2,), requested_duration_s=duration,
+                           elapsed_duration_s=duration, started_at_unix_s=time.time(),
+                           device_serial="SIM-OPHIR", sensor_serial="SIM-PROBE")
+        over_limit = any(sample.power_w * 1000 > request.maximum_power_mw for sample in samples)
+        attempt = PowerMeasurementAttempt(
+            attempt_id=str(uuid4()), attempted_at_unix_s=time.time(),
+            waveplate_angle_deg=self.waveplate_angle_deg, cadence="per_rotation_point",
+            status="over_limit" if over_limit else "measured",
+            error="Simulated raw power exceeds the configured ceiling." if over_limit else None,
+            fundamental_wavelength_nm=request.driving_wavelength_nm,
+            trace_id=trace.trace_id, maximum_allowed_power_mw=request.maximum_power_mw,
+            metadata={"simulation": True, "optics": request.optics_metadata,
+                      "rotation_angle_deg": self.sample_angle_deg},
+        )
+        writer.save_power_attempt(attempt, trace=trace)
+        if over_limit:
+            raise RuntimeError("Simulated incident-power safety check failed; no spectrum acquired at this angle.")
+        return attempt, trace
 
     def run_calibration(
         self,
@@ -849,6 +909,10 @@ class SimulatedCampaignBackend:
             spectrum=spectrum,
             metadata={
                 "simulation": True,
+                "optics": request.optics_metadata,
+                "power_control": {"optic": request.power_control_optic, "stage_key": "waveplate",
+                                  "physical_mount_angle_deg": self.waveplate_angle_deg},
+                "power_measurement_cadence": request.power_measurement_cadence,
                 "rotation": {
                     "target": request.rotation_target,
                     "target_name": request.rotation_target_name,
@@ -886,4 +950,4 @@ class SimulatedCampaignBackend:
     def set_operator_settings(self, settings: dict[str, float]) -> None:
         """Accept shared GUI settings; simulation has no motion readback error."""
 
-        return None
+        self._operator_settings = dict(settings)

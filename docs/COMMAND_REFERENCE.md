@@ -1,5 +1,37 @@
 # Command Reference
 
+## GUI optical configuration and power cadence
+
+In Scan Setup or Alignment, select one of the three **Optical configuration**
+presets. The first two use a rotating power polariser and respectively sample
+or downstream-waveplate rotation. The third uses a power waveplate before a
+polariser; choose the optic on the second stage separately. Selections are
+shared between tabs, remembered in projects, and locked while hardware is busy.
+Changing a selector performs no hardware action. Controls/plots use the selected
+role names while angles remain physical mount angles.
+
+For the first two presets, use one power setting or a full 360-degree rotation
+at every power. Multi-power scans require the displayed polarisation-reference
+acknowledgement. The existing waveplate Malus calibration is not used with a
+rotating power polariser. No automatic angular correction is applied in analysis.
+
+**Measure incident power** selects either:
+
+- **Once per power setting**: the existing trace is shared across its rotation
+  angles and replicate spectra.
+- **At every rotation angle**: move to the angle, measure/save power, retract
+  and verify the probe, then acquire that angle's replicate spectra. They share
+  this angle's trace; each new angle gets a fresh trace. This adds sampling,
+  settling and insertion/retraction time per angle, as estimated in preflight.
+
+Per-angle measurement records drift without repeating target-power feedback or
+retuning the first-stage optic. A failed/unsafe reading aborts before spectra
+and retains prior completed data. Selecting a second-stage linear polariser
+requires per-angle power and shows a reminder that the probe must measure after
+it. This role's quick-look curve uses achieved power for its intensity axis.
+Restart the GUI to load the new controls. All new hardware workflows were
+tested with fakes only; operator hardware verification remains outstanding.
+
 ## Windows / OneDrive save failures
 
 An error replacing `run_state.json.tmp` with `run_state.json` is a filesystem

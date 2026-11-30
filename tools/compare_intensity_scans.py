@@ -138,6 +138,7 @@ def run_comparison(
                       f"{run.window.wavelength_max_nm:g} nm | {len(run.results)} | "
                       f"{', '.join(str(n) for n in sorted({row.averages for row in run.results}))} | {root.name} |")
         run_records.append({"source_experiment": str(root), "driving_wavelength_nm": run.driving_wavelength_nm,
+                            "optics": run.dataset.config.get("optics", {}),
                             "window": asdict(run.window), "measurements": len(run.results),
                             "plotted_groups": sum(point["run_id"] == root.name for point in points),
                             "warnings": list(run.warnings), "source_sha256": checksums[root]})

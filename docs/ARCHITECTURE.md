@@ -3,6 +3,37 @@
 ```markdown
 # Architecture
 
+## Optical roles and rotation-point power
+
+`ScanRequest.power_control_optic` describes a `linear_polariser` or
+`waveplate_before_polariser` on the existing `waveplate` device handle.
+`rotation_target` describes `sample`, `polarization_half_waveplate` or
+`linear_polariser` on the existing `sample` handle. The three GUI presets derive
+from those two fields, avoiding an independent conflicting role mapping. Legacy
+defaults remain waveplate power control and sample rotation. Project settings,
+run config and measurement `optics`/`power_control` metadata retain the roles,
+analysis caveat and both raw mount angles. Legacy numeric columns remain
+`waveplate_angle_deg` and `sample_angle_deg`; their physical optic is identified
+by metadata. No device identifiers, drive mappings, limits or homing are changed.
+
+`power_measurement_cadence='per_rotation_point'` adds one guarded measurement
+after each second-stage move. Each attempt includes the rotation angle and
+optical context, is saved before spectra, and is shared by only that point's
+replicates. `per_intensity` keeps the existing shared block trace. Target-power
+mode still performs block feedback before the angle loop; subsequent per-angle
+reads record actual power without changing the first-stage angle. Existing
+validation checks every raw meter sample and requires probe-out immediately
+before sample acquisition. Simulation emits canonical per-point attempts/traces;
+no new raw-data representation or format version is introduced.
+
+The rotating-power-polariser modes validate single-power or full-range
+360-degree scans, with acknowledgement for multi-power comparisons. Their
+waveplate-specific calibration path and calibration button are disabled; the
+generic measured-feedback controller is unchanged. A second-stage polariser
+requires per-angle power, carries a changing-polarisation metadata flag, and
+uses measured power for GUI quick-look plots. Offline comparison recipes retain
+these optics fields and explicit analysis warnings without inventing corrections.
+
 ## Atomic publication and Windows sharing locks
 
 `data.atomic_io.replace_with_retry` is the shared final-publication step for
@@ -108,7 +139,7 @@ complete sequence to `RetractablePowerProbe`. Raw traces are persisted before
 statistics/safety acceptance. Simulation continues to model the same final
 shutter-closed, probe-out state.
 
-For a hardware angle scan, one `PowerMeasurementAttempt` and raw `PowerTrace`
+By default, for a hardware angle scan, one `PowerMeasurementAttempt` and raw `PowerTrace`
 are persisted before any spectra in each waveplate block. The trace statistics
 and IDs are shared by every sample-angle replicate in that block. Spectrum
 illumination passes through an immediate live probe-out guard, and `Acquisition`

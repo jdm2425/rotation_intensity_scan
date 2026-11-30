@@ -713,6 +713,7 @@ class SpectrometerCampaignBackend:
                 writer.save_metadata(
                     config={
                         "operation": "manual_target_power",
+                        "power_control_optic": request.power_control_optic,
                         "maximum_allowed_power_mw": self.maximum_power_mw,
                         "pi_velocity_mm_s": self.pi_velocity_mm_s,
                         "target_power_mw": request.target_power_mw,
@@ -902,6 +903,9 @@ class SpectrometerCampaignBackend:
                         "rotation_target_name": request.rotation_target_name,
                         "rotation_stage_key": "sample",
                         "rotation_angle_semantics": "physical_mount_angle_deg",
+                        "optics": request.optics_metadata,
+                        "power_control_optic": request.power_control_optic,
+                        "power_measurement_cadence": request.power_measurement_cadence,
                         "waveplate_angles_deg": list(request.intensity_values),
                         "intensity_mode": request.intensity_mode,
                         "spectra_per_point": request.spectra_per_point,
@@ -978,6 +982,7 @@ class SpectrometerCampaignBackend:
                         return False
                     self._wait_for_scan_resume(publish_log)
                     target_power_mw = None
+                    attempt = trace = None
                     if request.intensity_mode == "target_power_mw":
                         target_power_mw = float(intensity_value)
                         with timings.measure("power_target", target_power_mw=target_power_mw):
@@ -993,19 +998,24 @@ class SpectrometerCampaignBackend:
                     else:
                         waveplate_angle = float(intensity_value)
                         self.move_stage("waveplate", waveplate_angle, publish_snapshot)
-                        attempt, trace = self._persist_scan_power_attempt(
-                            waveplate_angle=waveplate_angle,
-                            writer=writer,
+                        if request.power_measurement_cadence == "per_intensity":
+                            attempt, trace = self._persist_scan_power_attempt(
+                                waveplate_angle=waveplate_angle, writer=writer,
+                                metadata={"optics": request.optics_metadata},
+                            )
+                    if trace is not None:
+                        self._beam_power_mw = trace.statistics.arithmetic_mean_power_mw
+                        publish_log(
+                            f"{request.power_control_name.capitalize()} {waveplate_angle:g} deg: incident power "
+                            f"{self._beam_power_mw:.6g} mW; raw trace saved."
                         )
-                    statistics = trace.statistics
-                    self._beam_power_mw = statistics.arithmetic_mean_power_mw
-                    publish_log(
-                        f"Waveplate {waveplate_angle:g} deg: incident power "
-                        f"{self._beam_power_mw:.6g} mW; raw trace saved."
-                    )
-                    publish_snapshot(self.snapshot())
+                        publish_snapshot(self.snapshot())
 
                     for sample_angle in request.sample_angles_deg:
+                        self._wait_for_scan_resume(publish_log)
+                        if self._motion_cancel.is_set():
+                            publish_log("Cancellation accepted before the next rotation-stage move.")
+                            return False
                         self._require_scan_connections("before sample-stage motion")
                         publish_log(
                             f"Moving {request.rotation_target_name} mount to "
@@ -1013,6 +1023,28 @@ class SpectrometerCampaignBackend:
                         )
                         with timings.measure("sample_move", sample_angle_deg=sample_angle):
                             self.move_stage("sample", sample_angle, publish_snapshot)
+                        self._wait_for_scan_resume(publish_log)
+                        if self._motion_cancel.is_set():
+                            publish_log("Cancellation accepted before rotation-point power measurement.")
+                            return False
+                        if request.power_measurement_cadence == "per_rotation_point":
+                            self._require_scan_connections("before rotation-point power measurement")
+                            with timings.measure("rotation_point_power", rotation_angle_deg=sample_angle):
+                                attempt, trace = self._persist_scan_power_attempt(
+                                    waveplate_angle=waveplate_angle, writer=writer,
+                                    cadence="per_rotation_point",
+                                    metadata={"optics": request.optics_metadata,
+                                              "rotation_angle_deg": float(sample_angle),
+                                              "target_power_mw": target_power_mw},
+                                )
+                            self._beam_power_mw = trace.statistics.arithmetic_mean_power_mw
+                            publish_log(
+                                f"{request.rotation_angle_label} {sample_angle:g} deg: measured "
+                                f"{self._beam_power_mw:.6g} mW; power optic held at {waveplate_angle:g} deg."
+                            )
+                            publish_snapshot(self.snapshot())
+                        assert trace is not None and attempt is not None
+                        statistics = trace.statistics
                         for replicate_index in range(1, request.spectra_per_point + 1):
                             with timings.measure("pre_acquisition_checks"):
                                 self._require_scan_connections("before spectrum acquisition")
@@ -1058,6 +1090,11 @@ class SpectrometerCampaignBackend:
                                 power_trace=trace,
                                 spectrum=spectrum,
                                 metadata={
+                                    "optics": request.optics_metadata,
+                                    "power_control": {"optic": request.power_control_optic,
+                                                      "stage_key": "waveplate",
+                                                      "physical_mount_angle_deg": float(waveplate_angle)},
+                                    "power_measurement_cadence": request.power_measurement_cadence,
                                     "rotation": {
                                         "target": request.rotation_target,
                                         "target_name": request.rotation_target_name,
@@ -1130,6 +1167,8 @@ class SpectrometerCampaignBackend:
         waveplate_angle: float,
         writer,
         trace_source=None,
+        cadence: str = "per_intensity",
+        metadata: dict[str, object] | None = None,
     ):
         attempt_id = str(uuid4())
         attempted_at = time.time()
@@ -1139,18 +1178,20 @@ class SpectrometerCampaignBackend:
                 attempt_id=attempt_id,
                 attempted_at=attempted_at,
                 trace_source=trace_source,
+                cadence=cadence,
+                metadata=metadata,
             )
         except Exception as error:
             failed = PowerMeasurementAttempt(
                 attempt_id=attempt_id,
                 attempted_at_unix_s=attempted_at,
                 waveplate_angle_deg=float(waveplate_angle),
-                cadence="per_intensity",
+                cadence=cadence,
                 status="failed",
                 fundamental_wavelength_nm=2000.0,
                 error=str(error),
                 maximum_allowed_power_mw=self.maximum_power_mw,
-                metadata={"source": "campaign_gui"},
+                metadata={"source": "campaign_gui", **(metadata or {})},
             )
             writer.save_power_attempt(failed)
             raise RuntimeError(
@@ -1160,7 +1201,7 @@ class SpectrometerCampaignBackend:
         writer.save_power_attempt(attempt, trace=trace)
         if attempt.status != "measured":
             raise RuntimeError(
-                f"Incident-power safety check failed at waveplate "
+                f"Incident-power safety check failed at power-control angle "
                 f"{waveplate_angle:g} deg: {attempt.error} Raw trace and failed "
                 "attempt were saved; no spectrum was acquired."
             )
@@ -1216,6 +1257,8 @@ class SpectrometerCampaignBackend:
                                      sampling_s=self.power_measurement_duration_s) if timings else nullcontext():
                     attempt, trace = self._persist_scan_power_attempt(
                         waveplate_angle=angle, writer=writer, trace_source=session,
+                        metadata={"power_control_optic": request.power_control_optic,
+                                  "purpose": "target_feedback"},
                     )
                 final["attempt"] = attempt
                 final["trace"] = trace
@@ -1265,8 +1308,10 @@ class SpectrometerCampaignBackend:
         attempt_id: str,
         attempted_at: float,
         trace_source=None,
+        cadence: str = "per_intensity",
+        metadata: dict[str, object] | None = None,
     ):
-        """Acquire and validate the one trace shared by an intensity block."""
+        """Acquire and validate a trace shared by one block or rotation point."""
 
         from hardware.power_probe import RetractablePowerProbe
 
@@ -1310,13 +1355,13 @@ class SpectrometerCampaignBackend:
             attempt_id=attempt_id,
             attempted_at_unix_s=attempted_at,
             waveplate_angle_deg=float(waveplate_angle),
-            cadence="per_intensity",
+            cadence=cadence,
             status=status,
             fundamental_wavelength_nm=2000.0,
             trace_id=trace.trace_id,
             error=error,
             maximum_allowed_power_mw=self.maximum_power_mw,
-            metadata={"source": "campaign_gui"},
+            metadata={"source": "campaign_gui", **(metadata or {})},
         )
         return attempt, trace
 

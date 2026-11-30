@@ -3,6 +3,24 @@
 ```markdown
 # Development Workflow
 
+## Optical modes and per-angle power regression
+
+```powershell
+python -m tests.test_optical_scan_modes
+python -m tests.test_gui_optical_configuration
+```
+
+These are hardware-free. The first uses injected fake devices to verify point
+power after motion/before spectra, unique/shared trace IDs, measured versus
+target power, no per-angle retuning, unsafe-read persistence and abort, safe
+probe/shutter cleanup, cancellation before the next move, and simulation
+round-trip metadata. It also tests optical-role validation and incompatible
+waveplate calibration rejection. The offscreen Qt test verifies all three
+presets, second-stage polariser selection, role labels, full-rotation warnings,
+acknowledgement, project persistence, busy locking and no motion signals caused
+by changing configuration. Existing GUI widget/live/preview, scan optimisation,
+persistence, campaign-project and analysis regressions remain required.
+
 ## Atomic-save/file-lock regression
 
 ```powershell

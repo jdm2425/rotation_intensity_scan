@@ -3,6 +3,41 @@
 ```markdown
 # Current State
 
+## Optical configurations and per-angle power (2026-11-30)
+
+Scan Setup and Alignment now share three explicit optical presets: rotating
+power polariser with sample rotation; rotating power polariser with a downstream
+polarisation waveplate; and a power waveplate before a polariser. In the third
+configuration the second stage can carry a sample, waveplate or linear polariser,
+as clarified by the operator. Device/manual-control labels, preflight, live plots,
+project settings, and saved configuration/measurement metadata reflect the roles.
+Serial numbers and internal stage keys are unchanged. All angles remain physical
+mount angles; no 2x optical-angle conversion or cross-run alignment is introduced.
+
+Rotating-power-polariser modes require one power setting or full 360-degree
+rotation coverage at each setting. Multi-power scans also require an explicit
+polarisation-reference acknowledgement. Waveplate-specific Malus calibration
+is not used in these modes; measured bounded feedback remains available.
+The second-stage linear-polariser role requires per-angle power measurement
+and displays the requirement that the probe see light after that polariser for
+an intensity scan. Its quick-look plots use achieved power.
+
+GUI power cadence now supports the existing `per_intensity` default and
+`per_rotation_point`. The latter measures after the second-stage move and before
+its spectra, saves one unique power attempt/trace per angle, and shares it only
+with that angle's replicates. Target feedback still sets the first stage once
+per power block; per-angle reads do not retune it. Unsafe/failed reads are saved
+and abort before spectra; completed earlier angles survive. Cancellation is
+checked before the next angle move. Probe/shutter guards and timing settings
+are retained. Simulation exercises the same per-angle trace/metadata contract.
+Offline scan comparisons preserve the optical metadata and warn when input
+polarisation changes with a power or rotation setting.
+
+Eight new hardware-free backend/state tests and the offscreen optical-widget
+regression pass, alongside 16 existing GUI, persistence and analysis modules.
+The layout was inspected offscreen. No hardware tests were run; revised physical
+configurations and per-angle acquisition remain operator-verified hardware work.
+
 ## Windows atomic-save lock recovery (2026-11-27)
 
 The reported OneDrive run failed while replacing `run_state.json.tmp` with

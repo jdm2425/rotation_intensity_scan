@@ -441,7 +441,32 @@ experiment directory as they are acquired. Cancellation is accepted before the
 next intensity block or spectrum, and cleanup leaves the shutter closed.
 
 `Second rotation stage carries` identifies whether the existing second
-PRM1-Z8 is moving the sample or a polarisation half-waveplate. The remembered
+PRM1-Z8 is moving the sample, a polarisation half-waveplate, or a linear
+polariser. Three optical presets in Scan Setup and Alignment distinguish:
+
+1. A rotating linear polariser controlling power, with sample rotation.
+2. A rotating linear polariser controlling power, with a downstream
+   polarisation waveplate rotating on the second stage.
+3. A power waveplate before a polariser, with the second stage's optic selected
+   separately (sample, downstream waveplate, or polariser).
+
+The first two require polarised input for angle-based power control. Changing
+their power setting changes the polarisation incident on the sample. Use a
+single power setting or a full 360-degree rotation at each power; the GUI
+requires acknowledgement for the latter comparison. No automatic polarisation
+angle conversion/alignment is applied. A rotating second-stage polariser
+requires power measurement at every angle, and an intensity scan needs the
+probe to measure after that polariser.
+
+`Measure incident power` offers once per power setting (the existing default)
+or at every rotation angle, shared by that angle's replicate spectra. The new
+option moves to the angle, acquires/persists fresh power with the guarded probe,
+retracts/verifies it, then acquires spectra. Targets are set once per power block;
+per-angle reads record achieved power without retuning the power optic. Sampling,
+settling and probe motion add time at each angle. All raw attempts/traces and
+both physical stage angles retain their roles in saved metadata.
+
+The remembered
 selection is shared with Alignment, updates controls, preflight, logs, and live
 plot labels, and is saved in run and measurement metadata. Angles remain
 physical mount angles in both modes; the application does not silently apply a

@@ -13,6 +13,40 @@ from hardware.devices.spectrometer.spectrum import Spectrum
 
 DEFAULT_MAXIMUM_POWER_MW = 20.0
 MAXIMUM_POWER_SETTING_MW = 3_000.0
+POWER_CONTROL_OPTICS = {"waveplate_before_polariser", "linear_polariser"}
+ROTATION_TARGET_NAMES = {
+    "sample": "sample",
+    "polarization_half_waveplate": "polarisation half-waveplate",
+    "linear_polariser": "linear polariser",
+}
+ROTATION_ANGLE_NAMES = {
+    "sample": "sample angle",
+    "polarization_half_waveplate": "polarisation HWP mount angle",
+    "linear_polariser": "polariser mount angle",
+}
+
+
+def optical_metadata(power_control_optic: str, rotation_target: str) -> dict[str, object]:
+    """Describe physical stage roles without converting mount angles."""
+    polariser = power_control_optic == "linear_polariser"
+    return {
+        "configuration": ("polariser_power_" + rotation_target if polariser else "waveplate_power"),
+        "power_control_optic": power_control_optic,
+        "power_stage_key": "waveplate",
+        "rotation_stage_key": "sample",
+        "rotation_target": rotation_target,
+        "angle_semantics": "physical_mount_angle_deg",
+        "input_polarisation_changes_with_power_setting": polariser,
+        "input_polarisation_changes_with_rotation": rotation_target == "linear_polariser",
+        "analysis_note": (
+            "Changing the power polariser angle changes input polarisation. Compare rotation curves "
+            "using their physical power-optic and rotation-stage angles; no automatic angular alignment is applied."
+            if polariser else
+            "The second-stage polariser changes both power and polarisation as it rotates. Use the per-angle measured powers."
+            if rotation_target == "linear_polariser" else
+            "Power waveplate is before a fixed linear polariser. Mount angles are retained."
+        ),
+    }
 
 
 def validate_power_limit(value: float) -> float:
@@ -94,8 +128,13 @@ class TargetPowerRequest:
     power_calibration_path: Path | None = None
     output_directory: Path = Path("results")
     maximum_power_mw: float = DEFAULT_MAXIMUM_POWER_MW
+    power_control_optic: str = "waveplate_before_polariser"
 
     def __post_init__(self) -> None:
+        if self.power_control_optic not in POWER_CONTROL_OPTICS:
+            raise ValueError("Choose a supported power-control optic.")
+        if self.power_control_optic == "linear_polariser" and self.power_calibration_path is not None:
+            raise ValueError("The saved waveplate Malus calibration cannot be used for a rotating linear polariser.")
         numeric = (
             self.target_power_mw,
             self.waveplate_min_deg,
@@ -152,13 +191,25 @@ class ScanRequest:
     harmonic_windows: tuple[HarmonicWindow, ...] = ()
     maximum_power_mw: float = DEFAULT_MAXIMUM_POWER_MW
     reuse_power_feedback: bool = True
+    power_control_optic: str = "waveplate_before_polariser"
+    power_measurement_cadence: str = "per_intensity"
+    polarisation_changes_acknowledged: bool = False
 
     def __post_init__(self) -> None:
         limit = validate_power_limit(self.maximum_power_mw)
-        if self.rotation_target not in {"sample", "polarization_half_waveplate"}:
+        if self.power_control_optic not in POWER_CONTROL_OPTICS:
+            raise ValueError("Choose a supported power-control optic.")
+        if self.power_measurement_cadence not in {"per_intensity", "per_rotation_point"}:
+            raise ValueError("Measure power once per power setting or at every rotation angle.")
+        if self.rotation_target not in ROTATION_TARGET_NAMES:
             raise ValueError(
-                "Rotation target must be sample or polarization_half_waveplate."
+                "Choose sample, downstream polarisation waveplate, or linear polariser for the second stage."
             )
+        if self.rotation_target == "linear_polariser":
+            if self.power_control_optic != "waveplate_before_polariser":
+                raise ValueError("For a rotating second-stage polariser, select the waveplate-power configuration.")
+            if self.power_measurement_cadence != "per_rotation_point":
+                raise ValueError("A rotating second-stage polariser requires power measurement at every rotation angle.")
         if self.intensity_mode not in {"target_power_mw", "waveplate_angle_deg"}:
             raise ValueError(
                 "Intensity mode must be target_power_mw or waveplate_angle_deg."
@@ -169,6 +220,17 @@ class ScanRequest:
             raise ValueError("At least one sample angle is required.")
         if not self.intensity_values:
             raise ValueError("At least one intensity value is required.")
+        if self.power_control_optic == "linear_polariser":
+            if self.power_calibration_path is not None:
+                raise ValueError("The saved waveplate Malus calibration cannot be used for a rotating linear polariser.")
+            if len(set(self.intensity_values)) > 1:
+                if not self.full_rotation_scan:
+                    raise ValueError(
+                        "A rotating power polariser changes input polarisation between power settings. "
+                        "Use one power setting or sample a full 360-degree rotation at every power."
+                    )
+                if not self.polarisation_changes_acknowledged:
+                    raise ValueError("Acknowledge the changing input polarisation and its implications for rotation analysis.")
         if self.intensity_mode == "target_power_mw" and any(
             value <= 0 for value in self.intensity_values
         ):
@@ -223,34 +285,38 @@ class ScanRequest:
         )
 
     @property
+    def full_rotation_scan(self) -> bool:
+        angles = set(self.sample_angles_deg)
+        return len(angles) >= 3 and max(angles) - min(angles) >= 360.0 - 1e-6
+
+    @property
+    def power_control_name(self) -> str:
+        return "linear polariser" if self.power_control_optic == "linear_polariser" else "power waveplate"
+
+    @property
+    def optics_metadata(self) -> dict[str, object]:
+        return {**optical_metadata(self.power_control_optic, self.rotation_target),
+                "polarisation_changes_acknowledged": self.polarisation_changes_acknowledged,
+                "full_rotation_scan": self.full_rotation_scan}
+
+    @property
     def rotation_target_name(self) -> str:
         """Human-readable object mounted on the second rotation stage."""
 
-        return (
-            "sample"
-            if self.rotation_target == "sample"
-            else "polarisation half-waveplate"
-        )
+        return ROTATION_TARGET_NAMES[self.rotation_target]
 
     @property
     def rotation_angle_name(self) -> str:
         """Human-readable name for the stored physical stage angle."""
 
-        return (
-            "sample angle"
-            if self.rotation_target == "sample"
-            else "polarisation HWP mount angle"
-        )
+        return ROTATION_ANGLE_NAMES[self.rotation_target]
 
     @property
     def rotation_angle_label(self) -> str:
         """Sentence-leading angle label while preserving the HWP acronym."""
 
-        return (
-            "Sample angle"
-            if self.rotation_target == "sample"
-            else "Polarisation HWP mount angle"
-        )
+        label = self.rotation_angle_name
+        return label[0].upper() + label[1:]
 
 
 @dataclass(frozen=True, slots=True)

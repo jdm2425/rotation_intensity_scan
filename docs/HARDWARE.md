@@ -15,8 +15,8 @@ Any new hardware discovery should be verified with the real device and then docu
 
 | Role | Device | Serial number | Current interface |
 |---|---|---:|---|
-| Waveplate rotation | Thorlabs PRM1-Z8 | `27268875` | pylablib / Kinesis |
-| Sample or polarization-HWP rotation | Thorlabs PRM1-Z8 | `27268870` | pylablib / Kinesis |
+| Power-control rotation (waveplate or polariser) | Thorlabs PRM1-Z8 | `27268875` | pylablib / Kinesis |
+| Sample, polarization-HWP or polariser rotation | Thorlabs PRM1-Z8 | `27268870` | pylablib / Kinesis |
 | Beam shutter | Thorlabs MFF002 controller/device | `37008491` | Thorlabs/Kinesis-compatible driver |
 | Spectrometer | Ocean Insight Ocean SR | `SR600415` | python-seabreeze; configured `pyseabreeze` |
 | Power-meter insertion | PI V-408.132020 on C-891.120200, axis 1 | `118054611` | PIPython / 64-bit PI GCS2 DLL |
@@ -24,6 +24,26 @@ Any new hardware discovery should be verified with the real device and then docu
 | Incident-power sensor | Ophir 3A-P-V1 thermopile | `3141552` | Juno channel 0 |
 
 The exact class names and configuration object names in `hardware/config.py` remain authoritative.
+
+### Operator-selected optical roles (2026-11-30)
+
+The operator requested GUI presets for a rotating power polariser with either
+sample or downstream-waveplate rotation, plus the existing power-waveplate
+configuration. The second stage may also carry a linear polariser for an
+intensity scan. These are operator-selected optic roles on the two existing
+controllers, not new bench verification or automatic stage reassignment.
+The first controller retains internal key `waveplate`, and the second retains
+`sample`; saved metadata identify the actual selected optic and physical angles.
+Selecting a preset never moves a device or changes its serial number.
+
+Changing the angle of a power polariser changes polarisation incident on the
+sample. Those presets require polarised incoming light and single-power or
+full-360-degree rotation scans with the appropriate analysis acknowledgement.
+For a rotating second-stage polariser, per-angle power reads are mandatory;
+the probe must be downstream of that polariser to measure its delivered power.
+The software does not infer that placement or relocate the probe. Existing
+shutter/probe optical-order assumptions and all motion interlocks remain as
+documented below. No hardware validation was performed for the new presets.
 
 ### Idle connection monitoring
 

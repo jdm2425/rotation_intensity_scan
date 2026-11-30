@@ -59,6 +59,9 @@ from gui.state import (
     LiveViewRequest,
     ScanRequest,
     ScanPreview,
+    POWER_CONTROL_OPTICS,
+    ROTATION_TARGET_NAMES,
+    ROTATION_ANGLE_NAMES,
     TargetPowerRequest,
     inclusive_range,
     parse_harmonic_windows,
@@ -115,8 +118,16 @@ class CampaignMainWindow(QMainWindow):
         self._rotation_target_mode = (
             remembered_rotation_target
             if remembered_rotation_target
-            in {"sample", "polarization_half_waveplate"}
+            in ROTATION_TARGET_NAMES
             else "sample"
+        )
+        remembered_power_optic = (
+            str(self.settings.value("scan/power_control_optic", "waveplate_before_polariser"))
+            if self._settings_enabled else "waveplate_before_polariser"
+        )
+        self._power_control_optic = (
+            remembered_power_optic if remembered_power_optic in POWER_CONTROL_OPTICS
+            and self._rotation_target_mode != "linear_polariser" else "waveplate_before_polariser"
         )
         interface_font = QApplication.font()
         interface_font.setPointSize(10)
@@ -407,9 +418,11 @@ class CampaignMainWindow(QMainWindow):
         grid = QGridLayout(manual)
         self.waveplate_position = self._angle_box()
         self.sample_position = self._angle_box()
-        grid.addWidget(QLabel("Waveplate target (deg)"), 0, 0)
+        self.devices_waveplate_target_label = QLabel("Power waveplate target (deg)")
+        grid.addWidget(self.devices_waveplate_target_label, 0, 0)
         grid.addWidget(self._position_target_control("waveplate", self.waveplate_position), 0, 1)
         waveplate_move = QPushButton("Move waveplate")
+        self.devices_waveplate_move = waveplate_move
         waveplate_move.clicked.connect(
             lambda: self.move_stage_requested.emit(
                 "waveplate", self.waveplate_position.value()
@@ -602,6 +615,14 @@ class CampaignMainWindow(QMainWindow):
         self.alignment_hardware_group = alignment_hardware
         hardware_form = QFormLayout(alignment_hardware)
         self._configure_form(hardware_form)
+        self.alignment_optical_configuration = self._optical_configuration_combo()
+        self.alignment_optical_configuration.currentIndexChanged.connect(
+            lambda: self._set_optical_configuration(str(self.alignment_optical_configuration.currentData()))
+        )
+        hardware_form.addRow("Optical configuration", self.alignment_optical_configuration)
+        self.alignment_optical_configuration_note = QLabel()
+        self.alignment_optical_configuration_note.setWordWrap(True)
+        hardware_form.addRow(self.alignment_optical_configuration_note)
         self.alignment_rotation_target = self._rotation_target_combo()
         self.alignment_rotation_target.currentIndexChanged.connect(
             lambda: self._set_rotation_target(
@@ -617,6 +638,7 @@ class CampaignMainWindow(QMainWindow):
         self.alignment_power_target.setValue(5.0)
         self.alignment_power_target.setSuffix(" mW")
         waveplate_button = QPushButton("Move waveplate")
+        self.alignment_waveplate_move = waveplate_button
         waveplate_button.clicked.connect(
             lambda: self._alignment_move(
                 "waveplate", self.alignment_waveplate_target.value()
@@ -886,6 +908,23 @@ class CampaignMainWindow(QMainWindow):
         self.scan_form = form
         self._configure_form(form)
         self.sample_angles = QLineEdit("0 10 20")
+        self.optical_configuration = self._optical_configuration_combo()
+        self.optical_configuration.currentIndexChanged.connect(
+            lambda: self._set_optical_configuration(str(self.optical_configuration.currentData()))
+        )
+        self.optical_configuration_note = QLabel()
+        self.optical_configuration_note.setWordWrap(True)
+        self.optical_configuration_note.setStyleSheet("padding: 7px; border: 1px solid #bd9b48; border-radius: 4px;")
+        self.polarisation_changes_ack = QCheckBox("I understand that changing power changes the input polarisation")
+        self.polarisation_changes_ack.toggled.connect(self._update_preflight)
+        self.power_measurement_cadence = QComboBox()
+        self.power_measurement_cadence.addItem("Once per power setting (shared across rotation angles)", "per_intensity")
+        self.power_measurement_cadence.addItem("At every rotation angle (shared by its replicate spectra)", "per_rotation_point")
+        self.power_measurement_cadence.setToolTip(
+            "Each angle adds power sampling, settling and probe insertion/retraction. "
+            "The power optic is set once per power setting; per-angle measurements do not retune it."
+        )
+        self.power_measurement_cadence.currentIndexChanged.connect(self._update_preflight)
         self.rotation_target = self._rotation_target_combo()
         self.sample_definition = QComboBox()
         self.sample_definition.addItem("Manual list", "list")
@@ -990,7 +1029,11 @@ class CampaignMainWindow(QMainWindow):
         output_layout.addWidget(self.output_browse)
         self.notes = QTextEdit()
         self.notes.setMaximumHeight(80)
+        form.addRow("Optical configuration", self.optical_configuration)
+        form.addRow("Optical path and interpretation", self.optical_configuration_note)
+        form.addRow("Polarisation acknowledgement", self.polarisation_changes_ack)
         form.addRow("Second rotation stage carries", self.rotation_target)
+        form.addRow("Measure incident power", self.power_measurement_cadence)
         form.addRow("Sample-angle definition", self.sample_definition)
         form.addRow("Sample angles (deg)", self.sample_angles)
         form.addRow("Sample range start", self.sample_range_start)
@@ -1651,7 +1694,7 @@ class CampaignMainWindow(QMainWindow):
             )
             self.alignment_power_interlock_note.setText(
                 "Hardware power operations close and verify the shutter before "
-                "probe or waveplate motion, open it only for power acquisition, "
+                "probe or power-control stage motion, open it only for power acquisition, "
                 "save raw traces, retract the probe, and finish shutter-closed."
                 if hardware
                 else "Power operations simulate shutter closure, probe insertion, "
@@ -1660,6 +1703,103 @@ class CampaignMainWindow(QMainWindow):
             self.safe_button.setEnabled(True)
             self._ensure_button_text_visible()
 
+    @property
+    def _power_stage_name(self) -> str:
+        return "Power polariser" if self._power_control_optic == "linear_polariser" else "Power waveplate"
+
+    @property
+    def _rotation_stage_name(self) -> str:
+        return {"sample": "Sample", "polarization_half_waveplate": "Polarisation HWP",
+                "linear_polariser": "Polariser"}[self._rotation_target_mode]
+
+    def _stage_role_label(self, key: str, default: str) -> str:
+        if key == "waveplate":
+            return self._power_stage_name
+        if key == "sample":
+            return self._rotation_stage_name
+        return default
+
+    def _optical_configuration_combo(self) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("1. Rotating power polariser + sample rotation", "polariser_sample")
+        combo.addItem("2. Rotating power polariser + polarisation waveplate", "polariser_polarisation")
+        combo.addItem("3. Power waveplate before polariser", "waveplate_power")
+        key = ("polariser_polarisation" if self._rotation_target_mode == "polarization_half_waveplate"
+               else "polariser_sample") if self._power_control_optic == "linear_polariser" else "waveplate_power"
+        combo.setCurrentIndex(combo.findData(key))
+        return combo
+
+    def _set_optical_configuration(self, configuration: str) -> None:
+        if self._scan_running or self._calibration_running or (self._latest_snapshot is not None and self._latest_snapshot.busy):
+            self._sync_optical_configuration()
+            return
+        if configuration not in {"polariser_sample", "polariser_polarisation", "waveplate_power"}:
+            return
+        self._power_control_optic = "waveplate_before_polariser" if configuration == "waveplate_power" else "linear_polariser"
+        if hasattr(self, "polarisation_changes_ack"):
+            self.polarisation_changes_ack.setChecked(False)
+        target = ("sample" if configuration == "polariser_sample" else "polarization_half_waveplate"
+                  if configuration == "polariser_polarisation" else self._rotation_target_mode)
+        self._set_rotation_target(target)
+        if self._settings_enabled:
+            self.settings.setValue("scan/power_control_optic", self._power_control_optic)
+        self._update_calibration_summary()
+
+    def _sync_optical_configuration(self) -> None:
+        linear = self._power_control_optic == "linear_polariser"
+        key = ("polariser_polarisation" if self._rotation_target_mode == "polarization_half_waveplate"
+               else "polariser_sample") if linear else "waveplate_power"
+        for name in ("optical_configuration", "alignment_optical_configuration"):
+            combo = getattr(self, name, None)
+            if combo is not None:
+                with QSignalBlocker(combo):
+                    combo.setCurrentIndex(combo.findData(key))
+        for name in ("rotation_target", "alignment_rotation_target"):
+            combo = getattr(self, name, None)
+            if combo is not None:
+                with QSignalBlocker(combo):
+                    combo.setCurrentIndex(combo.findData(self._rotation_target_mode))
+        if hasattr(self, "optical_configuration_note"):
+            target = ROTATION_TARGET_NAMES[self._rotation_target_mode]
+            if linear:
+                note = (
+                    f"Input → rotating linear polariser (power) → {target} on the second stage. "
+                    "Requires polarised incoming light for angle-based power control. "
+                    "Changing the power setting changes polarisation incident on the sample. Use one power setting for "
+                    "a rotation scan, or a full 360° scan at each power with the acknowledgement below. "
+                    "Comparisons must account for the changed polarisation reference. "
+                    "Waveplate Malus calibration is not used in this configuration."
+                )
+            elif self._rotation_target_mode == "linear_polariser":
+                note = (
+                    "Input → power waveplate (first stage) → linear polariser (second stage) → sample. "
+                    "Rotating the polariser can change power and polarisation: power will be measured at each angle. "
+                    "For an intensity scan, the probe must measure after the rotating polariser."
+                )
+            else:
+                note = (
+                    f"Input → rotating power waveplate → fixed linear polariser → {target} on the second stage. "
+                    "Choose one rotation angle for an intensity scan, or a list/range for a rotation scan."
+                )
+            self.optical_configuration_note.setText(note + " All recorded angles are physical mount angles.")
+            if hasattr(self, "alignment_optical_configuration_note"):
+                self.alignment_optical_configuration_note.setText(
+                    f"Power polariser → {target}. Requires polarised input. Changing power changes sample "
+                    "polarisation: use one power setting or a full 360° scan at each power. See Scan Setup."
+                    if linear else
+                    "Power waveplate → rotating polariser. Measure power at every angle, with the probe after the polariser."
+                    if self._rotation_target_mode == "linear_polariser" else
+                    f"Power waveplate → fixed polariser → {target}. See Scan Setup for angle lists and power cadence."
+                )
+            self.polarisation_changes_ack.setVisible(linear)
+            self.power_calibration.setEnabled(not linear)
+            self.power_calibration.setToolTip(
+                "Waveplate-only calibration is not used with a rotating linear polariser."
+                if linear else "Optional calibration for the power waveplate before the fixed polariser."
+            )
+            index = self.intensity_mode.findData("waveplate_angle_deg")
+            self.intensity_mode.setItemText(index, self._power_stage_name + " angle (deg)")
+
     def _rotation_target_combo(self) -> QComboBox:
         combo = QComboBox()
         combo.addItem("Sample mounted on rotation stage", "sample")
@@ -1667,6 +1807,7 @@ class CampaignMainWindow(QMainWindow):
             "Polarisation half-waveplate mounted on rotation stage",
             "polarization_half_waveplate",
         )
+        combo.addItem("Linear polariser mounted on the second rotation stage", "linear_polariser")
         index = combo.findData(self._rotation_target_mode)
         combo.setCurrentIndex(max(0, index))
         combo.setToolTip(
@@ -1676,9 +1817,18 @@ class CampaignMainWindow(QMainWindow):
         return combo
 
     def _set_rotation_target(self, target: str) -> None:
-        if target not in {"sample", "polarization_half_waveplate"}:
+        if target not in ROTATION_TARGET_NAMES:
+            return
+        if self._scan_running or self._calibration_running or (self._latest_snapshot is not None and self._latest_snapshot.busy):
+            self._sync_optical_configuration()
             return
         self._rotation_target_mode = target
+        if target == "linear_polariser":
+            self._power_control_optic = "waveplate_before_polariser"
+            if hasattr(self, "power_measurement_cadence"):
+                self.power_measurement_cadence.setCurrentIndex(
+                    self.power_measurement_cadence.findData("per_rotation_point")
+                )
         for combo_name in ("rotation_target", "alignment_rotation_target"):
             combo = getattr(self, combo_name, None)
             if combo is None:
@@ -1690,14 +1840,25 @@ class CampaignMainWindow(QMainWindow):
                 combo.blockSignals(False)
         if self._settings_enabled:
             self.settings.setValue("scan/rotation_target", target)
+            self.settings.setValue("scan/power_control_optic", self._power_control_optic)
         self._apply_rotation_target_labels()
         if hasattr(self, "preflight_text"):
             self._update_preflight()
+        if hasattr(self, "calibration_summary"):
+            self._update_calibration_summary()
 
     def _apply_rotation_target_labels(self) -> None:
-        hwp = self._rotation_target_mode == "polarization_half_waveplate"
-        short_name = "Polarisation HWP" if hwp else "Sample"
-        angle_name = "HWP mount angle" if hwp else "Sample angle"
+        short_name = self._rotation_stage_name
+        angle_name = ROTATION_ANGLE_NAMES[self._rotation_target_mode]
+        angle_name = angle_name[0].upper() + angle_name[1:]
+        self._sync_optical_configuration()
+        if hasattr(self, "devices_waveplate_target_label"):
+            self.devices_waveplate_target_label.setText(f"{self._power_stage_name} target (deg)")
+            self.devices_waveplate_move.setText(f"Move {self._power_stage_name.lower()}")
+            self.devices_home_waveplate.setText(f"Home {self._power_stage_name.lower()}")
+        if hasattr(self, "alignment_waveplate_move"):
+            self.alignment_waveplate_move.setText(f"Move {self._power_stage_name.lower()}")
+            self.alignment_home_waveplate.setText(f"Home {self._power_stage_name.lower()}")
         if hasattr(self, "devices_sample_target_label"):
             self.devices_sample_target_label.setText(f"{angle_name} target (deg)")
             self.devices_sample_move.setText(f"Move {short_name}")
@@ -1719,6 +1880,7 @@ class CampaignMainWindow(QMainWindow):
                     label.setText(text)
         if hasattr(self, "_device_table_snapshots"):
             self._device_table_snapshots.pop("sample", None)
+            self._device_table_snapshots.pop("waveplate", None)
             if self._latest_snapshot is not None:
                 self._update_device_table(self._latest_snapshot)
                 self._update_alignment_hardware_status(self._latest_snapshot)
@@ -1738,13 +1900,9 @@ class CampaignMainWindow(QMainWindow):
             if snapshot.beam_power_mw is None
             else f"{snapshot.beam_power_mw:.3f} mW"
         )
-        rotation_name = (
-            "Polarisation HWP"
-            if self._rotation_target_mode == "polarization_half_waveplate"
-            else "Sample"
-        )
+        rotation_name = self._rotation_stage_name
         self.alignment_hardware_status.setText(
-            f"Power waveplate {waveplate_value}  |  {rotation_name} "
+            f"{self._power_stage_name} {waveplate_value}  |  {rotation_name} "
             f"{rotation_value}  |  Measured power {power_value}"
         )
 
@@ -1775,6 +1933,9 @@ class CampaignMainWindow(QMainWindow):
             spectra_per_point=self.spectra_per_point.value(),
             integration_time_ms=self.integration_time.value(),
             averages=self.averages.value(),
+            power_control_optic=self._power_control_optic,
+            power_measurement_cadence=str(self.power_measurement_cadence.currentData()),
+            polarisation_changes_acknowledged=self.polarisation_changes_ack.isChecked(),
             reuse_power_feedback=self.reuse_power_feedback.isChecked(),
             acquire_background=self.background.isChecked(),
             output_directory=Path(self.output_directory.text()).expanduser(),
@@ -1788,7 +1949,7 @@ class CampaignMainWindow(QMainWindow):
             target_minimum_angle_step_deg=self.target_minimum_step.value(),
             power_calibration_path=(
                 Path(self.power_calibration.text()).expanduser()
-                if self.power_calibration.text().strip()
+                if self.power_calibration.text().strip() and self._power_control_optic == "waveplate_before_polariser"
                 else None
             ),
             driving_wavelength_nm=self.driving_wavelength.value(),
@@ -1848,6 +2009,13 @@ class CampaignMainWindow(QMainWindow):
         )
 
     def _update_calibration_summary(self) -> None:
+        if self._power_control_optic == "linear_polariser":
+            self.calibration_summary.setText(
+                "This calibration fits a power waveplate before a fixed polariser. "
+                "For a rotating power polariser, use measured feedback without this waveplate fit."
+            )
+            self.calibration_run_button.setEnabled(False)
+            return
         try:
             request = self._calibration_request()
         except ValueError as error:
@@ -1960,13 +2128,15 @@ class CampaignMainWindow(QMainWindow):
         coordinate = (
             "target powers (mW)"
             if request.intensity_mode == "target_power_mw"
-            else "waveplate angles (deg)"
+            else f"{request.power_control_name} angles (deg)"
         )
         hardware = self._mode == "hardware"
         unsupported_target = False
         safety_text = (
             f"Hardware scan will move the second rotation stage carrying the "
-            f"{request.rotation_target_name}, measure power once per waveplate block, "
+            f"{request.rotation_target_name}, measure power "
+            + ("at every rotation angle, " if request.power_measurement_cadence == "per_rotation_point"
+               else "once per power setting, ") +
             "save every raw trace and spectrum immediately, and end with the shutter "
             "closed. Entered rotation angles are physical mount angles."
             if hardware
@@ -1990,6 +2160,16 @@ class CampaignMainWindow(QMainWindow):
             self._operator_settings["power_measurement_duration_s"]
             + self._operator_settings["power_settle_time_s"]
         )
+        if request.power_measurement_cadence == "per_rotation_point":
+            per_angle_traces = len(request.intensity_values) * len(request.sample_angles_deg)
+            if request.intensity_mode == "target_power_mw":
+                power_traces += per_angle_traces
+            else:
+                power_traces = per_angle_traces
+            power_seconds = power_traces * (
+                self._operator_settings["power_measurement_duration_s"]
+                + self._operator_settings["power_settle_time_s"]
+            )
         detector_seconds = (
             request.total_spectra
             * request.integration_time_ms
@@ -2006,7 +2186,8 @@ class CampaignMainWindow(QMainWindow):
         identities = ""
         if hardware and self._latest_snapshot:
             identities = "\nDevices: " + ", ".join(
-                f"{device.key}={device.identity}" for device in self._latest_snapshot.devices
+                f"{self._stage_role_label(device.key, device.name)}={device.identity}"
+                for device in self._latest_snapshot.devices
             )
         harmonic_summary = (
             ", ".join(
@@ -2018,7 +2199,10 @@ class CampaignMainWindow(QMainWindow):
         )
         self.preflight_text.setPlainText(
             f"Rotation target: {request.rotation_target_name}\n"
-            f"Physical stage: second PRM1-Z8 ('sample' stage key)\n"
+            f"Power control: {request.power_control_name}\n"
+            f"Power measurement: {'every rotation angle' if request.power_measurement_cadence == 'per_rotation_point' else 'once per power setting'}\n"
+            "The power optic is set once per power setting; per-angle measurements record actual power without retuning.\n"
+            "Rotation stage: second PRM1-Z8 (identified in Devices)\n"
             f"{len(request.sample_angles_deg)} {request.rotation_angle_name}s\n"
             f"{len(request.intensity_values)} {coordinate}\n"
             f"{request.spectra_per_point} independent spectra per point\n"
@@ -2069,7 +2253,7 @@ class CampaignMainWindow(QMainWindow):
             answer = QMessageBox.warning(
                 self,
                 "Start hardware scan",
-                f"This scan will move the power-control waveplate and the second "
+                f"This scan will move the {request.power_control_name} and the second "
                 f"rotation stage carrying the {request.rotation_target_name}. It will "
                 "insert and retract the PI "
                 "power probe, open the laser shutter for power and spectrum acquisition, "
@@ -2085,6 +2269,8 @@ class CampaignMainWindow(QMainWindow):
         self._scan_running = True
         self.rotation_target.setEnabled(False)
         self.alignment_rotation_target.setEnabled(False)
+        self.optical_configuration.setEnabled(False)
+        self.alignment_optical_configuration.setEnabled(False)
         self._scan_paused = False
         self._active_scan_request = request
         self._run_groups.clear()
@@ -2239,17 +2425,18 @@ class CampaignMainWindow(QMainWindow):
             self._log("PI referencing was required/offered but not approved.")
 
     def _request_rotation_home(self, stage: str) -> None:
+        role = self._stage_role_label(stage, stage)
         answer = QMessageBox.warning(
             self,
-            f"Home {stage} stage",
-            f"The shutter will be closed and verified, then the {stage} stage will "
+            f"Home {role} stage",
+            f"The shutter will be closed and verified, then the {role} stage will "
             "run its hardware homing routine. Confirm cables and mounts can traverse "
             "the full homing path.\n\nStart homing?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self._log(f"Operator approved {stage} hardware homing.")
+            self._log(f"Operator approved {role} hardware homing.")
             self.home_rotation_requested.emit(stage)
 
     def _alignment_move(self, stage: str, position: float) -> None:
@@ -2262,7 +2449,7 @@ class CampaignMainWindow(QMainWindow):
             )
         )
         if not connected:
-            self._show_error(f"Connect the {stage} stage before moving it.")
+            self._show_error(f"Connect the {self._stage_role_label(stage, stage)} stage before moving it.")
             return
         if self._live_running:
             self.worker.queue_live_stage_move(stage, position)
@@ -2293,6 +2480,7 @@ class CampaignMainWindow(QMainWindow):
                 request = TargetPowerRequest(
                     target_power_mw=target,
                     maximum_power_mw=self._operator_settings["maximum_power_mw"],
+                    power_control_optic=self._power_control_optic,
                     waveplate_min_deg=self.target_branch_min.value(),
                     waveplate_max_deg=self.target_branch_max.value(),
                     monotonic_direction=str(self.target_direction.currentData()),
@@ -2301,7 +2489,7 @@ class CampaignMainWindow(QMainWindow):
                     target_minimum_angle_step_deg=self.target_minimum_step.value(),
                     power_calibration_path=(
                         Path(self.power_calibration.text()).expanduser()
-                        if self.power_calibration.text().strip()
+                        if self.power_calibration.text().strip() and self._power_control_optic == "waveplate_before_polariser"
                         else None
                     ),
                     output_directory=Path(self.output_directory.text()).expanduser(),
@@ -2312,11 +2500,11 @@ class CampaignMainWindow(QMainWindow):
             answer = QMessageBox.warning(
                 self,
                 "Set hardware target power",
-                f"This will run bounded waveplate feedback to reach {target:g} mW.\n\n"
+                f"This will run bounded {self._power_stage_name.lower()} feedback to reach {target:g} mW.\n\n"
                 f"Reviewed branch: {request.waveplate_min_deg:g} to "
                 f"{request.waveplate_max_deg:g} deg ({request.monotonic_direction}).\n"
                 f"Tolerance: +/-{request.target_tolerance_mw:g} mW.\n\n"
-                "The shutter will be closed for probe and waveplate motion, opened "
+                f"The shutter will be closed for probe and {self._power_stage_name.lower()} motion, opened "
                 "only for each power trace, then closed with the probe retracted. "
                 "All feedback traces will be saved.\n\nProceed?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
@@ -2611,6 +2799,10 @@ class CampaignMainWindow(QMainWindow):
         self.alignment_canvas.draw_idle()
 
     def _show_snapshot(self, snapshot: GuiSnapshot) -> None:
+        for combo in (self.optical_configuration, self.alignment_optical_configuration,
+                      self.rotation_target, self.alignment_rotation_target,
+                      self.power_measurement_cadence, self.polarisation_changes_ack):
+            combo.setEnabled(not snapshot.busy and not self._scan_running and not self._calibration_running)
         old_device = next((device for device in self._latest_snapshot.devices if device.key == "spectrometer"), None) if self._latest_snapshot else None
         new_device = next((device for device in snapshot.devices if device.key == "spectrometer"), None)
         if (new_device is not None and new_device.connection is ConnectionState.CONNECTED
@@ -2872,12 +3064,8 @@ class CampaignMainWindow(QMainWindow):
             connection_text = (
                 device.connection.value.upper() if device.available else "DISABLED"
             )
-            display_name = (
-                "Polarisation HWP rotation stage"
-                if device.key == "sample"
-                and self._rotation_target_mode == "polarization_half_waveplate"
-                else device.name
-            )
+            display_name = (self._stage_role_label(device.key, device.name) + " rotation stage"
+                            if device.key in {"waveplate", "sample"} else device.name)
             values = (
                 display_name,
                 connection_text,
@@ -3146,7 +3334,8 @@ class CampaignMainWindow(QMainWindow):
         self.scan_axes.clear()
         series_values = sorted({key[0] for key in self._run_groups})
         request = self._active_scan_request
-        rotation_scan = bool(request and len(request.sample_angles_deg) > 1)
+        polariser_intensity_scan = bool(request and request.rotation_target == "linear_polariser")
+        rotation_scan = bool(request and len(request.sample_angles_deg) > 1 and not polariser_intensity_scan)
         if rotation_scan:
             for value in series_values:
                 points = sorted(
@@ -3160,7 +3349,7 @@ class CampaignMainWindow(QMainWindow):
                     label=(
                         f"Target {value:g} mW"
                         if measurement.target_power_mw is not None
-                        else f"Waveplate {value:g} deg"
+                        else f"{request.power_control_name.capitalize()} {value:g} deg"
                     ),
                 )
             self.scan_axes.set_title(
@@ -3170,6 +3359,17 @@ class CampaignMainWindow(QMainWindow):
             self.scan_axes.set_xlabel(
                 f"{request.rotation_angle_label} (deg)"
             )
+        elif polariser_intensity_scan:
+            for value in series_values:
+                points = sorted((key, items) for key, items in self._run_groups.items() if key[0] == value)
+                self._plot_quick_series(
+                    points,
+                    x_from=lambda key, items: float(np.mean([item.power_mw for item in items])),
+                    label=(f"Target setting {value:g} mW" if request.intensity_mode == "target_power_mw"
+                           else f"{request.power_control_name.capitalize()} {value:g} deg"),
+                )
+            self.scan_axes.set_title("Live polariser intensity scan: mean signal +/- SEM")
+            self.scan_axes.set_xlabel("Achieved power (mW)")
         elif request and len(request.intensity_values) > 1:
             points = sorted(self._run_groups.items())
             self._plot_quick_series(
@@ -3186,7 +3386,7 @@ class CampaignMainWindow(QMainWindow):
             self.scan_axes.set_xlabel(
                 "Achieved power (mW)"
                 if request.intensity_mode == "target_power_mw"
-                else "Waveplate angle (deg)"
+                else request.power_control_name.capitalize() + " angle (deg)"
             )
         else:
             items = next(iter(self._run_groups.values()))
@@ -3397,6 +3597,8 @@ class CampaignMainWindow(QMainWindow):
         self._scan_running = False
         self.rotation_target.setEnabled(True)
         self.alignment_rotation_target.setEnabled(True)
+        self.optical_configuration.setEnabled(True)
+        self.alignment_optical_configuration.setEnabled(True)
         self._scan_paused = False
         self.cancel_button.setEnabled(False)
         self.pause_scan_button.setEnabled(False)
@@ -3611,6 +3813,9 @@ class CampaignMainWindow(QMainWindow):
     def _project_scan_settings(self) -> dict[str, object]:
         return {
             "rotation_target": self._rotation_target_mode,
+            "power_control_optic": self._power_control_optic,
+            "power_measurement_cadence": str(self.power_measurement_cadence.currentData()),
+            "polarisation_changes_acknowledged": self.polarisation_changes_ack.isChecked(),
             "sample_definition": str(self.sample_definition.currentData()),
             "sample_angles": self.sample_angles.text(),
             "sample_range_start": self.sample_range_start.value(),
@@ -3645,6 +3850,10 @@ class CampaignMainWindow(QMainWindow):
     def _apply_project_scan_settings(self, values: dict[str, object]) -> None:
         if not values:
             return
+        if self._scan_running or self._calibration_running or (self._latest_snapshot is not None and self._latest_snapshot.busy):
+            return
+        optic = str(values.get("power_control_optic", "waveplate_before_polariser"))
+        self._power_control_optic = optic if optic in POWER_CONTROL_OPTICS else "waveplate_before_polariser"
         self._set_combo_data(self.rotation_target, values.get("rotation_target"))
         self._set_combo_data(self.sample_definition, values.get("sample_definition"))
         self.sample_angles.setText(str(values.get("sample_angles", self.sample_angles.text())))
@@ -3672,6 +3881,8 @@ class CampaignMainWindow(QMainWindow):
         self.integration_time.setValue(float(values.get("integration_time_ms", self.integration_time.value())))
         self.averages.setValue(int(values.get("averages", self.averages.value())))
         self.reuse_power_feedback.setChecked(bool(values.get("reuse_power_feedback", True)))
+        self._set_combo_data(self.power_measurement_cadence, values.get("power_measurement_cadence", "per_intensity"))
+        self.polarisation_changes_ack.setChecked(bool(values.get("polarisation_changes_acknowledged", False)))
         self.background.setChecked(bool(values.get("acquire_background", self.background.isChecked())))
         self.experiment_name.setText(str(values.get("experiment_name", self.experiment_name.text())))
         self.notes.setPlainText(str(values.get("notes", self.notes.toPlainText())))
@@ -3707,7 +3918,7 @@ class CampaignMainWindow(QMainWindow):
                     "",
                     f"Rotation target: {target_name}",
                     f"Last {angle_name}: {latest.sample_angle_deg:g} deg",
-                    f"Last waveplate angle: {latest.waveplate_angle_deg:g} deg",
+                    f"Last power-control {'polariser' if latest.metadata.get('power_control', {}).get('optic') == 'linear_polariser' else 'waveplate'} angle: {latest.waveplate_angle_deg:g} deg",
                     f"Last achieved power: {latest.power_mw}",
                 ]
             )
